@@ -108,7 +108,8 @@ class PicoocClient:
     """Minimal read-only Picooc client for body composition history."""
 
     def __init__(self, login: str, password: str, *, region: str | None = None, role_name: str | None = None):
-        self.login = login.strip()
+        # Keep account id on `username` — never shadow the `login()` method.
+        self.username = login.strip()
         self.password = password
         self.region = (region or _region()).strip().lower()
         self.role_name = (role_name or "").strip()
@@ -140,10 +141,10 @@ class PicoocClient:
         form = self._values("user_login_new")
         email = ""
         phone = ""
-        if _looks_like_phone(self.login):
-            phone = self.login
+        if _looks_like_phone(self.username):
+            phone = self.username
         else:
-            email = self.login
+            email = self.username
         req = {
             "appver": form["appver"],
             "timestamp": form["timestamp"],

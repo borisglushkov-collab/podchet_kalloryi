@@ -1,7 +1,13 @@
 from datetime import date
 
 from data_collector import _normalize_snapshot
-from picooc_client import normalize_picooc_row
+from picooc_client import PicoocClient, normalize_picooc_row
+
+
+def test_picooc_client_login_method_not_shadowed_by_username():
+    client = PicoocClient("user@example.com", "secret")
+    assert client.username == "user@example.com"
+    assert callable(client.login)
 
 
 def test_normalize_picooc_row_maps_body_fields():
