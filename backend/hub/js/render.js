@@ -377,9 +377,21 @@ export function sourceStatusCards(d) {
       label: "Picooc",
       connected: !!conn.picooc?.connected,
       st: ss.picooc,
-      detail: d.body_composition?.source === "picooc" || d.weight_kg != null
-        ? (d.body_composition?.source === "picooc" ? `вес ${d.weight_kg}` : "вес есть")
-        : "пусто",
+      detail: (() => {
+        const pico = ss.picooc;
+        if (pico?.ok && pico.count != null) {
+          if (Number(pico.count) > 0) {
+            return d.body_composition?.source === "picooc" && d.weight_kg != null
+              ? `вес ${d.weight_kg}`
+              : `замеров ${pico.count}`;
+          }
+          return "сегодня 0 замеров";
+        }
+        if (d.body_composition?.source === "picooc" && d.weight_kg != null) {
+          return `вес ${d.weight_kg}`;
+        }
+        return pico?.ok === false && pico?.error === "not_connected" ? "не подключён" : "пусто";
+      })(),
     },
   ];
   return `<div class="source-grid">${rows.map((r) => {
