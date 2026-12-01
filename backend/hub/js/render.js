@@ -306,6 +306,7 @@ export function sourceLabel(key, status) {
   const names = {
     mi_fitness: "Mi Fitness",
     xiaomi_home: "Весы",
+    picooc: "Picooc",
     fatsecret: "FatSecret",
     medm: "MedM",
   };
@@ -371,6 +372,14 @@ export function sourceStatusCards(d) {
       connected: !!conn.medm?.connected,
       st: ss.medm,
       detail: d.bp?.length ? `АД ${d.bp.length}` : "пусто",
+    },
+    {
+      label: "Picooc",
+      connected: !!conn.picooc?.connected,
+      st: ss.picooc,
+      detail: d.body_composition?.source === "picooc" || d.weight_kg != null
+        ? (d.body_composition?.source === "picooc" ? `вес ${d.weight_kg}` : "вес есть")
+        : "пусто",
     },
   ];
   return `<div class="source-grid">${rows.map((r) => {
@@ -646,6 +655,7 @@ function renderSourcesPane() {
         ${connectionBadge(!!conn.xiaomi?.connected, "Xiaomi")}
         ${connectionBadge(!!conn.fatsecret?.connected, "FatSecret")}
         ${connectionBadge(!!conn.medm?.connected, "MedM")}
+        ${connectionBadge(!!conn.picooc?.connected, "Picooc")}
       </div>
       <div class="sub" style="margin-top:8px">${cs.running ? `Авто-сбор каждые ${cs.interval_min} мин` : "Авто-сбор не запущен"}</div>
       ${cs.last_result?.collected_at ? `<div class="sub">Последний сбор: ${new Date(cs.last_result.collected_at).toLocaleString("ru-RU")}</div>` : ""}
@@ -694,6 +704,14 @@ function renderSourcesPane() {
       <input id="medm-pass" type="password" placeholder="Пароль" autocomplete="current-password" />
       <button class="btn primary" id="medm-login" type="button">Подключить MedM</button>
       ${conn.medm?.connected ? `<button class="btn ghost" id="disconnect-medm" type="button">Отключить</button>` : ""}
+    </div>
+    <div class="card wide form lift">
+      <h2>Picooc</h2>
+      <p class="hint">${conn.picooc?.connected ? "Подключён · вес из приложения Picooc" : "Логин как в приложении Picooc (не кабинет магазина)"}</p>
+      <input id="picooc-login" placeholder="Email / телефон Picooc" autocomplete="username" />
+      <input id="picooc-pass" type="password" placeholder="Пароль" autocomplete="current-password" />
+      <button class="btn primary" id="picooc-login-btn" type="button">Подключить Picooc</button>
+      ${conn.picooc?.connected ? `<button class="btn ghost" id="disconnect-picooc" type="button">Отключить</button>` : ""}
     </div>
     <div class="card wide form lift">
       <h2>Импорт CSV давления</h2>

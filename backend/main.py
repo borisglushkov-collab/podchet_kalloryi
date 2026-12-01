@@ -972,6 +972,12 @@ class MedMLoginRequest(BaseModel):
     password: str
 
 
+class PicoocLoginRequest(BaseModel):
+    login: str
+    password: str
+    role_name: str | None = None
+
+
 @app.post("/api/health/medm-login")
 async def medm_login_endpoint(request: MedMLoginRequest):
     from medm_bp import medm_login
@@ -980,6 +986,17 @@ async def medm_login_endpoint(request: MedMLoginRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ok", "record_id": record_id}
+
+
+@app.post("/api/health/picooc-login")
+async def picooc_login_endpoint(request: PicoocLoginRequest):
+    from picooc_client import picooc_login
+
+    try:
+        info = await picooc_login(request.login, request.password, role_name=request.role_name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", **info}
 
 
 @app.get("/api/health/medm-bp")
@@ -1038,7 +1055,12 @@ async def disconnect_source(source: str):
 
         cleared = clear_creds()
         return {"status": "ok", "source": "medm", "cleared": cleared}
-    raise HTTPException(status_code=400, detail="source must be xiaomi|fatsecret|medm")
+    if key in {"picooc", "picooc_scale"}:
+        from picooc_client import clear_creds
+
+        cleared = clear_creds()
+        return {"status": "ok", "source": "picooc", "cleared": cleared}
+    raise HTTPException(status_code=400, detail="source must be xiaomi|fatsecret|medm|picooc")
 
 
 @app.get("/api/health/xiaomi-devices")

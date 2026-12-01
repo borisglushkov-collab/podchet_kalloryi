@@ -307,7 +307,12 @@ export function applySnapshotToDay(d, snap, { force = false, onWeight } = {}) {
   if (
     snap.weight?.kg != null
     && (force || !d.locks.weight)
-    && (force || d.weight_kg == null || snap.weight.source === "xiaomi_home")
+    && (
+      force
+      || d.weight_kg == null
+      || snap.weight.source === "xiaomi_home"
+      || snap.weight.source === "picooc"
+    )
   ) {
     const bc = bodyCompositionFromWeight(snap.weight);
     if (bc) {
@@ -712,7 +717,7 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
       value: weightVal != null ? String(weightVal) : "Нет данных",
       sub: weightVal != null
         ? [bc?.bmi != null ? `ИМТ ${bc.bmi}` : "кг", weightClock || stamp].filter(Boolean).join(" · ")
-        : "Встаньте на весы Xiaomi",
+        : "Встаньте на весы Xiaomi или Picooc",
       empty: weightVal == null,
       viz: weightVal != null && bc?.body_score != null ? "progress" : "none",
       vizData: {

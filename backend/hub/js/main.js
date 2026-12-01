@@ -814,6 +814,22 @@ async function medmLogin() {
   }
 }
 
+async function picoocLogin() {
+  const login = val("picooc-login");
+  const password = val("picooc-pass");
+  if (!login || !password) return toast("Введите логин и пароль Picooc из приложения");
+  try {
+    await healthApi.picoocLogin({ login, password });
+    const passEl = document.getElementById("picooc-pass");
+    if (passEl) passEl.value = "";
+    toast("Picooc подключён");
+    await fetchCollectorStatus();
+    await refreshData();
+  } catch (err) {
+    handleApiError(err);
+  }
+}
+
 function openHealthDetail(id) {
   if (!id) return;
   state.healthDetail = id;
@@ -1026,11 +1042,13 @@ function bind() {
   document.getElementById("xi-verify")?.addEventListener("click", xiaomiVerify);
   document.getElementById("xi-tokens")?.addEventListener("click", xiaomiSetTokens);
   document.getElementById("medm-login")?.addEventListener("click", medmLogin);
+  document.getElementById("picooc-login-btn")?.addEventListener("click", picoocLogin);
   document.getElementById("fatsecret-connect")?.addEventListener("click", fatsecretConnect);
   document.getElementById("fs-verify")?.addEventListener("click", fatsecretVerify);
   document.getElementById("disconnect-xiaomi")?.addEventListener("click", () => disconnectSource("xiaomi"));
   document.getElementById("disconnect-fatsecret")?.addEventListener("click", () => disconnectSource("fatsecret"));
   document.getElementById("disconnect-medm")?.addEventListener("click", () => disconnectSource("medm"));
+  document.getElementById("disconnect-picooc")?.addEventListener("click", () => disconnectSource("picooc"));
 }
 
 function wireShell() {

@@ -77,10 +77,18 @@ def _connection_status() -> dict[str, Any]:
         medm_ok = bool(creds and creds[0])
     except Exception:
         medm_ok = False
+    picooc_ok = False
+    try:
+        from picooc_client import is_connected as picooc_connected
+
+        picooc_ok = bool(picooc_connected())
+    except Exception:
+        picooc_ok = False
     return {
         "xiaomi": {"connected": xiaomi_ok},
         "fatsecret": {"connected": fatsecret_ok},
         "medm": {"connected": medm_ok},
+        "picooc": {"connected": picooc_ok},
     }
 
 
@@ -774,8 +782,12 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
         else:
             snap["sleep"] = None
 
-    # Weight from Xiaomi Home scale (body composition) — newest reading of the day.
+    # Weight / body composition — pick newest reading of the day across scale sources.
+    weight_candidates: list[dict[str, Any]] = []
+    had_explicit_scale_day = False
+
     if "weight_home" in raw:
+        had_explicit_scale_day = True
         home_weight = list(raw.get("weight_home") or [])
         home_weight.sort(key=_record_timestamp, reverse=True)
         if home_weight:
@@ -784,10 +796,11 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
             w = bd.get("weight")
             if w is not None:
                 try:
-                    snap["weight"] = {
+                    cand: dict[str, Any] = {
                         "kg": round(float(w), 1),
                         "source": "xiaomi_home",
                         "measured_at": _measured_at_iso(latest_hw),
+                        "_ts": _record_timestamp(latest_hw),
                     }
                     for field in (
                         "bmi", "bodyFat", "muscle", "water", "bone", "visceralFat",
@@ -795,31 +808,76 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
                     ):
                         val = bd.get(field)
                         if val is not None:
-                            snap["weight"][field] = round(float(val), 1)
+                            cand[field] = round(float(val), 1)
+                    weight_candidates.append(cand)
                 except (ValueError, TypeError):
                     pass
-        else:
-            # Explicit empty day from scale fetch — clear stale weight on merge.
-            snap["weight"] = None
 
-    # Weight from Mi Fitness (fallback if no Xiaomi Home data)
+    if "weight_picooc" in raw:
+        had_explicit_scale_day = True
+        for row in list(raw.get("weight_picooc") or []):
+            try:
+                kg = float(row.get("weight") or row.get("kg"))
+            except (TypeError, ValueError):
+                continue
+            if kg <= 0:
+                continue
+            cand = {
+                "kg": round(kg, 1),
+                "source": str(row.get("source") or "picooc"),
+                "measured_at": row.get("measured_at") or _measured_at_iso(row),
+                "_ts": _record_timestamp(row),
+            }
+            for src, dst in (
+                ("bmi", "bmi"),
+                ("bodyFat", "bodyFat"),
+                ("muscle", "muscle"),
+                ("water", "water"),
+                ("bone", "bone"),
+                ("visceralFat", "visceralFat"),
+                ("bodyAge", "bodyAge"),
+                ("bmr", "bmr"),
+                ("bodyScore", "bodyScore"),
+                ("heartRate", "heartRate"),
+                ("skeletalMuscle", "skeletalMuscle"),
+                ("protein", "protein"),
+            ):
+                val = row.get(src)
+                if val is not None:
+                    try:
+                        cand[dst] = round(float(val), 1)
+                    except (TypeError, ValueError):
+                        pass
+            weight_candidates.append(cand)
+
     weight_list = list(raw.get("weight") or [])
-    if weight_list and "weight" not in snap:
+    if weight_list:
         weight_list.sort(key=_record_timestamp, reverse=True)
         latest_item = weight_list[0]
         latest_v = _parse_value(latest_item)
         w = latest_v.get("weight")
         if w is not None:
             try:
-                snap["weight"] = {
+                cand = {
                     "kg": round(float(w), 1),
+                    "source": "mi_fitness",
                     "measured_at": _measured_at_iso(latest_item),
+                    "_ts": _record_timestamp(latest_item),
                 }
                 bmi = latest_v.get("bmi")
                 if bmi:
-                    snap["weight"]["bmi"] = round(float(bmi), 1)
+                    cand["bmi"] = round(float(bmi), 1)
+                weight_candidates.append(cand)
             except (ValueError, TypeError):
                 pass
+
+    if weight_candidates:
+        best = max(weight_candidates, key=lambda c: float(c.get("_ts") or 0))
+        best.pop("_ts", None)
+        snap["weight"] = best
+    elif had_explicit_scale_day:
+        # Explicit empty day from Xiaomi/Picooc fetch — clear stale weight on merge.
+        snap["weight"] = None
 
     # Heart rate — value has {"bpm": 70, "type": 0}; keep day stats + latest sample.
     hr_list = list(raw.get("heart_rate") or [])
@@ -1151,6 +1209,20 @@ async def collect_for_date(target_date: date | None = None) -> dict[str, Any]:
     except Exception as exc:
         logger.warning("FatSecret fetch failed: %s", exc)
         sources["fatsecret"] = {"ok": False, "error": str(exc)}
+
+    try:
+        from picooc_client import fetch_scale_rows_for_date, is_connected as picooc_connected
+
+        if not picooc_connected():
+            sources["picooc"] = {"ok": False, "error": "not_connected"}
+        else:
+            picooc_rows = await fetch_scale_rows_for_date(day)
+            raw["weight_picooc"] = picooc_rows
+            sources["picooc"] = {"ok": True, "count": len(picooc_rows)}
+            logger.info("Picooc scale (%s): %d records", day.isoformat(), len(picooc_rows))
+    except Exception as exc:
+        logger.warning("Picooc scale fetch failed: %s", exc)
+        sources["picooc"] = {"ok": False, "error": str(exc)}
 
     any_ok = any(bool(s.get("ok")) for s in sources.values())
     snapshot = _normalize_snapshot(raw, day)
