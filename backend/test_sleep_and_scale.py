@@ -41,6 +41,8 @@ def test_pick_sleep_does_not_sum_two_nights():
     assert sleep["total_min"] == 480
     assert sleep["deep_min"] == 100
     assert sleep["avg_hr"] == 65
+    assert sleep["wake_at"].startswith("2026-08-20T07:30")
+    assert sleep["bed_at"].startswith("2026-08-19T23:30")
 
 
 def test_pick_sleep_prefers_asleep_over_in_bed():

@@ -31,7 +31,11 @@ def _merge_nutrition(
 
     if incoming_source == "fatsecret":
         return incoming
-    if existing_source == "fatsecret" and incoming_count < existing_count:
+    # Hub client sync often rebuilds meals without source=fatsecret. Never let an
+    # equal/smaller non-FatSecret payload replace a FatSecret diary.
+    if existing_source == "fatsecret" and incoming_source != "fatsecret":
+        if incoming_count > existing_count:
+            return incoming
         return existing
     if incoming_count >= existing_count:
         return incoming
@@ -189,7 +193,12 @@ def _is_blank_cloud_metric(key: str, value: Any) -> bool:
     if key == "body_composition":
         return value.get("weight_kg") is None and value.get("kg") is None
     if key == "heart_rate":
-        return value.get("avg") is None and value.get("min") is None and value.get("max") is None
+        return (
+            value.get("avg") is None
+            and value.get("min") is None
+            and value.get("max") is None
+            and value.get("latest") is None
+        )
     return False
 
 

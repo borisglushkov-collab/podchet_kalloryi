@@ -844,6 +844,19 @@ async def sleep_debug(date: str):
     return await debug_sleep_for_date(target)
 
 
+@app.get("/api/health/steps-debug/{date}")
+async def steps_debug(date: str):
+    from datetime import date as Date
+
+    from data_collector import debug_steps_for_date
+
+    try:
+        target = Date.fromisoformat(date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD") from exc
+    return await debug_steps_for_date(target)
+
+
 @app.post("/api/coach-health-chat", response_model=CoachChatResponse)
 async def coach_health_chat(request: CoachHealthChatRequest):
     message = (request.message or "").strip() or "Что улучшить по этому дню?"
@@ -959,6 +972,12 @@ class MedMLoginRequest(BaseModel):
     password: str
 
 
+class PicoocLoginRequest(BaseModel):
+    login: str
+    password: str
+    role_name: str | None = None
+
+
 @app.post("/api/health/medm-login")
 async def medm_login_endpoint(request: MedMLoginRequest):
     from medm_bp import medm_login
@@ -967,6 +986,17 @@ async def medm_login_endpoint(request: MedMLoginRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ok", "record_id": record_id}
+
+
+@app.post("/api/health/picooc-login")
+async def picooc_login_endpoint(request: PicoocLoginRequest):
+    from picooc_client import picooc_login
+
+    try:
+        info = await picooc_login(request.login, request.password, role_name=request.role_name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", **info}
 
 
 @app.get("/api/health/medm-bp")
@@ -1025,7 +1055,12 @@ async def disconnect_source(source: str):
 
         cleared = clear_creds()
         return {"status": "ok", "source": "medm", "cleared": cleared}
-    raise HTTPException(status_code=400, detail="source must be xiaomi|fatsecret|medm")
+    if key in {"picooc", "picooc_scale"}:
+        from picooc_client import clear_creds
+
+        cleared = clear_creds()
+        return {"status": "ok", "source": "picooc", "cleared": cleared}
+    raise HTTPException(status_code=400, detail="source must be xiaomi|fatsecret|medm|picooc")
 
 
 @app.get("/api/health/xiaomi-devices")
