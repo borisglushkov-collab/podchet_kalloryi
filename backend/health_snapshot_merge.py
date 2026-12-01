@@ -193,7 +193,12 @@ def _is_blank_cloud_metric(key: str, value: Any) -> bool:
     if key == "body_composition":
         return value.get("weight_kg") is None and value.get("kg") is None
     if key == "heart_rate":
-        return value.get("avg") is None and value.get("min") is None and value.get("max") is None
+        return (
+            value.get("avg") is None
+            and value.get("min") is None
+            and value.get("max") is None
+            and value.get("latest") is None
+        )
     return False
 
 

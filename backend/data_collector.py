@@ -362,6 +362,26 @@ def _sleep_session(item: dict[str, Any]) -> dict[str, Any] | None:
         if bed_date is None:
             bed_date = datetime.fromtimestamp(device_bed_ts, tz=timezone.utc).astimezone(_USER_TZ).date()
 
+    # Clock labels: prefer device window, else bout bedtime/wake_up_time.
+    label_bed_ts = device_bed_ts
+    label_wake_ts = device_wake_ts
+    if label_bed_ts is None and bt:
+        try:
+            bt_i = int(bt)
+            if bt_i > 1_000_000_000_000:
+                bt_i //= 1000
+            label_bed_ts = bt_i
+        except (TypeError, ValueError):
+            label_bed_ts = None
+    if label_wake_ts is None and wt:
+        try:
+            wt_i = int(wt)
+            if wt_i > 1_000_000_000_000:
+                wt_i //= 1000
+            label_wake_ts = wt_i
+        except (TypeError, ValueError):
+            label_wake_ts = None
+
     out = {
         "total_min": asleep_min,
         "deep_min": deep,
@@ -370,8 +390,11 @@ def _sleep_session(item: dict[str, Any]) -> dict[str, Any] | None:
         "avg_hr": avg_hr,
         "wake_date": wake_date,
         "bed_date": bed_date,
+        # Keep device_* for fragment merge only (exact Xiaomi device window).
         "device_bed_ts": device_bed_ts,
         "device_wake_ts": device_wake_ts,
+        "label_bed_ts": label_bed_ts,
+        "label_wake_ts": label_wake_ts,
     }
     if in_bed_min and in_bed_min != asleep_min:
         out["in_bed_min"] = in_bed_min
@@ -394,15 +417,23 @@ def _merge_sleep_sessions(parts: list[dict[str, Any]]) -> dict[str, Any]:
     rem = sum(int(s.get("rem_min") or 0) for s in parts)
     in_beds = [int(s["in_bed_min"]) for s in parts if s.get("in_bed_min") is not None]
     hrs = [int(s["avg_hr"]) for s in parts if s.get("avg_hr") is not None]
+    bed_ts_vals = [int(s["device_bed_ts"]) for s in parts if s.get("device_bed_ts") is not None]
+    wake_ts_vals = [int(s["device_wake_ts"]) for s in parts if s.get("device_wake_ts") is not None]
+    label_bed_vals = [int(s["label_bed_ts"]) for s in parts if s.get("label_bed_ts") is not None]
+    label_wake_vals = [int(s["label_wake_ts"]) for s in parts if s.get("label_wake_ts") is not None]
+    # Prefer calendar dates from the longest bout when merging fragments.
+    anchor = max(parts, key=lambda s: int(s.get("total_min") or 0))
     out: dict[str, Any] = {
         "total_min": total,
         "deep_min": deep,
         "light_min": light,
         "rem_min": rem,
-        "wake_date": parts[0].get("wake_date"),
-        "bed_date": parts[0].get("bed_date"),
-        "device_bed_ts": parts[0].get("device_bed_ts"),
-        "device_wake_ts": parts[0].get("device_wake_ts"),
+        "wake_date": anchor.get("wake_date"),
+        "bed_date": anchor.get("bed_date"),
+        "device_bed_ts": min(bed_ts_vals) if bed_ts_vals else None,
+        "device_wake_ts": max(wake_ts_vals) if wake_ts_vals else None,
+        "label_bed_ts": min(label_bed_vals) if label_bed_vals else None,
+        "label_wake_ts": max(label_wake_vals) if label_wake_vals else None,
     }
     if in_beds:
         out["in_bed_min"] = max(in_beds)
@@ -454,6 +485,12 @@ def _pick_sleep_for_day(sleep_list: list[dict[str, Any]], target_date: date) -> 
             out["avg_hr"] = best["avg_hr"]
         if best.get("in_bed_min") is not None:
             out["in_bed_min"] = int(best["in_bed_min"])
+        bed_at = _ts_to_iso(best.get("label_bed_ts") or best.get("device_bed_ts"))
+        wake_at = _ts_to_iso(best.get("label_wake_ts") or best.get("device_wake_ts"))
+        if bed_at:
+            out["bed_at"] = bed_at
+        if wake_at:
+            out["wake_at"] = wake_at
         return out
 
     def _best(pool: list[dict[str, Any]]) -> dict[str, Any]:
@@ -784,29 +821,63 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
             except (ValueError, TypeError):
                 pass
 
-    # Heart rate — value has {"bpm": 70, "type": 0}
-    hr_list = raw.get("heart_rate") or []
+    # Heart rate — value has {"bpm": 70, "type": 0}; keep day stats + latest sample.
+    hr_list = list(raw.get("heart_rate") or [])
     if hr_list:
-        vals = []
+        samples: list[dict[str, Any]] = []
         for item in hr_list:
             v = _parse_value(item)
             bpm = v.get("bpm")
-            if bpm is not None:
+            if bpm is None:
+                continue
+            try:
+                bpm_i = int(bpm)
+            except (ValueError, TypeError):
+                continue
+            try:
+                ts = int(item.get("time") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            try:
+                upd = int(item.get("update_time") or 0)
+            except (TypeError, ValueError):
+                upd = 0
+            zone: int | None = None
+            if item.get("zone_offset") is not None:
                 try:
-                    vals.append(int(bpm))
-                except (ValueError, TypeError):
-                    pass
-        if vals:
-            snap["heart_rate"] = {
+                    zone = int(item.get("zone_offset"))
+                except (TypeError, ValueError):
+                    zone = None
+            samples.append({"bpm": bpm_i, "time": ts, "update_time": upd, "zone_offset": zone})
+        if samples:
+            samples.sort(key=lambda s: int(s.get("time") or 0))
+            vals = [int(s["bpm"]) for s in samples]
+            latest = samples[-1]
+            max_upd = max((int(s.get("update_time") or 0) for s in samples), default=0)
+            zone = next(
+                (s["zone_offset"] for s in reversed(samples) if s.get("zone_offset") is not None),
+                None,
+            )
+            hr_out: dict[str, Any] = {
                 "avg": round(sum(vals) / len(vals)),
                 "min": min(vals),
                 "max": max(vals),
                 "samples": len(vals),
+                "latest": int(latest["bpm"]),
             }
+            sample_at = _ts_to_iso(latest.get("time"), zone)
+            updated_at = _ts_to_iso(max_upd or latest.get("time"), zone)
+            if sample_at:
+                hr_out["sample_at"] = sample_at
+            if updated_at:
+                hr_out["updated_at"] = updated_at
+            snap["heart_rate"] = hr_out
 
     # Workouts key is always set by Mi Fitness day summary (may be empty).
     if "workouts" in raw:
-        snap["workouts"] = [_normalize_workout(w) for w in (raw.get("workouts") or [])]
+        workouts = [_normalize_workout(w) for w in (raw.get("workouts") or [])]
+        workouts.sort(key=lambda w: str(w.get("start_at") or ""), reverse=True)
+        snap["workouts"] = workouts
 
     # Blood pressure from Mi Fitness (MedM overwrites below when present).
     bp_list = list(raw.get("blood_pressure") or [])

@@ -4,7 +4,9 @@ import {
   applySnapshotToDay,
   buildHealthTiles,
   clearManualLocks,
+  cloudFreshnessHint,
   emptyDay,
+  formatMetricClock,
   formatSleepDuration,
   hasManualLocks,
   importNutritionMeals,
@@ -15,6 +17,7 @@ import {
   normalizeMedsTaken,
   normalizeMedTime,
   normalizeNutritionItem,
+  parseMetricInstant,
   setMedTakenTime,
   sleepQualityLabel,
   stepsCloudHint,
@@ -238,25 +241,89 @@ test("buildHealthTiles wires available day metrics", () => {
   d.sleep_deep_min = 63;
   d.sleep_light_min = 245;
   d.sleep_rem_min = 93;
+  d.sleep_wake_at = "2026-09-28T07:12:00+03:00";
   d.steps = 6244;
   d.steps_distance_m = 3755;
   d.steps_calories = 312;
-  d.heart_rate = { avg: 74, min: 49, max: 115, samples: 117 };
+  d.heart_rate = {
+    avg: 74,
+    min: 49,
+    max: 115,
+    samples: 117,
+    latest: 81,
+    sample_at: "2026-09-28T18:40:00+03:00",
+  };
   d.bp = [{ systolic: 139, diastolic: 87, pulse: 72, measured_at: "2026-09-28T10:00:00", source: "medm" }];
   d.weight_kg = 111.3;
-  d.workouts = [{ name: "Ходьба", duration_min: 10, calories: 49 }];
+  d.weight_measured_at = "2026-09-28T08:05:00";
+  d.body_composition = { weight_kg: 111.3, bmi: 34.1, measured_at: "2026-09-28T08:05:00" };
+  d.workouts = [{ name: "Ходьба", duration_min: 10, calories: 49, start_at: "2026-09-28T17:00:00+00:00" }];
   const tiles = buildHealthTiles(d, { miConnected: true, dateLabel: "28 сентября" });
   assert.equal(tiles.length, 7);
   const byId = Object.fromEntries(tiles.map((t) => [t.id, t]));
   assert.equal(byId.sleep.value, "6 ч 41 мин");
   assert.equal(byId.sleep.empty, false);
+  assert.match(byId.sleep.sub, /подъём 07:12/);
   assert.equal(byId.steps.value, "6244");
-  assert.equal(byId.heart.value, "74");
+  assert.equal(byId.heart.value, "81");
+  assert.match(byId.heart.sub, /18:40/);
+  assert.match(byId.heart.sub, /ср\. 74/);
   assert.equal(byId.activity.value, "312");
   assert.equal(byId.bp.value, "139/87");
+  assert.match(byId.bp.sub, /10:00/);
   assert.equal(byId.weight.value, "111.3");
+  assert.match(byId.weight.sub, /08:05/);
   assert.equal(byId.workouts.value, "1");
-  assert.ok(byId.sleep.sub.includes("28 сентября"));
+  assert.match(byId.workouts.sub, /20:00|17:00/);
+});
+
+test("formatMetricClock treats naive ISO as Moscow wall time", () => {
+  assert.equal(formatMetricClock("2026-09-28T10:00:00"), "10:00");
+  assert.equal(formatMetricClock("2026-09-28T18:40:00+03:00"), "18:40");
+  assert.ok(Number.isFinite(parseMetricInstant("2026-09-28T10:00:00")));
+});
+
+test("cloudFreshnessHint mirrors steps hint wording", () => {
+  const now = Date.parse("2026-10-21T21:00:00+03:00");
+  assert.match(
+    cloudFreshnessHint("2026-10-21T14:13:14+03:00", { now, staleMinutes: 90 }),
+    /облако до 14:13/,
+  );
+});
+
+test("applySnapshotToDay keeps latest metric timestamps", () => {
+  const d = emptyDay("2026-10-21");
+  applySnapshotToDay(
+    d,
+    {
+      source: "mi_fitness_auto",
+      sleep: {
+        total_min: 400,
+        deep_min: 60,
+        light_min: 240,
+        rem_min: 100,
+        bed_at: "2026-10-20T23:10:00+03:00",
+        wake_at: "2026-10-21T06:50:00+03:00",
+      },
+      heart_rate: {
+        avg: 70,
+        min: 50,
+        max: 110,
+        samples: 40,
+        latest: 76,
+        sample_at: "2026-10-21T15:01:00+03:00",
+        updated_at: "2026-10-21T15:02:00+03:00",
+      },
+      weight: { kg: 110.2, measured_at: "2026-10-21T08:00:00", source: "xiaomi_home" },
+    },
+    { force: true },
+  );
+  assert.equal(d.sleep_wake_at, "2026-10-21T06:50:00+03:00");
+  assert.equal(d.sleep_bed_at, "2026-10-20T23:10:00+03:00");
+  assert.equal(d.heart_rate.latest, 76);
+  assert.equal(d.heart_rate.sample_at, "2026-10-21T15:01:00+03:00");
+  assert.equal(d.weight_measured_at, "2026-10-21T08:00:00");
+  assert.equal(d.body_composition.measured_at, "2026-10-21T08:00:00");
 });
 
 test("buildHealthTiles keeps empty placeholders", () => {

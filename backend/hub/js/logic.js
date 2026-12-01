@@ -31,6 +31,8 @@ export const emptyDay = (date) => ({
   sleep_rem_min: null,
   sleep_in_bed_min: null,
   sleep_avg_hr: null,
+  sleep_bed_at: null,
+  sleep_wake_at: null,
   steps: null,
   steps_distance_m: null,
   steps_calories: null,
@@ -38,6 +40,7 @@ export const emptyDay = (date) => ({
   steps_sample_at: null,
   heart_rate: null,
   weight_kg: null,
+  weight_measured_at: null,
   body_composition: null,
   notes: "",
   meds_taken: [],
@@ -239,6 +242,7 @@ export function bodyCompositionFromWeight(w) {
     heart_rate: w.heartRate ?? null,
     skeletal_muscle_kg: w.skeletalMuscle ?? null,
     protein_kg: w.protein ?? null,
+    measured_at: w.measured_at || null,
     source: w.source || "xiaomi_home",
   };
 }
@@ -287,6 +291,8 @@ export function applySnapshotToDay(d, snap, { force = false, onWeight } = {}) {
       else d.sleep_in_bed_min = null;
       if (snap.sleep?.avg_hr != null) d.sleep_avg_hr = Number(snap.sleep.avg_hr);
       else d.sleep_avg_hr = null;
+      d.sleep_bed_at = snap.sleep?.bed_at ? String(snap.sleep.bed_at) : null;
+      d.sleep_wake_at = snap.sleep?.wake_at ? String(snap.sleep.wake_at) : null;
     } else if (force && cloudSleep && Object.prototype.hasOwnProperty.call(snap, "sleep") && snap.sleep == null) {
       d.sleep_min = null;
       d.sleep_deep_min = null;
@@ -294,6 +300,8 @@ export function applySnapshotToDay(d, snap, { force = false, onWeight } = {}) {
       d.sleep_rem_min = null;
       d.sleep_in_bed_min = null;
       d.sleep_avg_hr = null;
+      d.sleep_bed_at = null;
+      d.sleep_wake_at = null;
     }
   }
   if (
@@ -305,6 +313,7 @@ export function applySnapshotToDay(d, snap, { force = false, onWeight } = {}) {
     if (bc) {
       d.weight_kg = bc.weight_kg;
       d.body_composition = bc;
+      d.weight_measured_at = bc.measured_at || null;
       if (force) d.locks.weight = false;
       if (typeof onWeight === "function") onWeight(bc.weight_kg);
     }
@@ -501,27 +510,58 @@ export function sleepQualityPct(sleepMin) {
   return Math.max(0, Math.min(100, Math.round((n / 480) * 100)));
 }
 
-/** Xiaomi cloud freshness for steps (upload time), or null. */
-export function stepsCloudHint(day, { now = Date.now(), staleMinutes = 90 } = {}) {
-  const raw = day?.steps_updated_at || day?.steps_sample_at;
-  if (!raw) return null;
-  const updated = Date.parse(raw);
-  if (!Number.isFinite(updated)) return null;
-  const ageMin = (now - updated) / 60000;
-  const t = new Date(updated).toLocaleTimeString("ru-RU", {
+/**
+ * Parse metric timestamps. Naive ISO (no zone) is treated as Europe/Moscow wall time.
+ */
+export function parseMetricInstant(iso) {
+  if (!iso) return NaN;
+  const s = String(iso).trim();
+  if (!s) return NaN;
+  if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(s)) return Date.parse(s);
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)/);
+  if (m) {
+    const time = m[2].length === 5 ? `${m[2]}:00` : m[2];
+    return Date.parse(`${m[1]}T${time}+03:00`);
+  }
+  return Date.parse(s);
+}
+
+/** HH:MM in Europe/Moscow for a metric timestamp, or null. */
+export function formatMetricClock(iso) {
+  const ms = parseMetricInstant(iso);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toLocaleTimeString("ru-RU", {
     hour: "2-digit",
     minute: "2-digit",
     timeZone: "Europe/Moscow",
   });
+}
+
+/**
+ * Cloud freshness label from an ISO timestamp ("облако HH:MM"), or null.
+ */
+export function cloudFreshnessHint(iso, { now = Date.now(), staleMinutes = 90 } = {}) {
+  if (!iso) return null;
+  const updated = parseMetricInstant(iso);
+  if (!Number.isFinite(updated)) return null;
+  const ageMin = (now - updated) / 60000;
+  const t = formatMetricClock(iso);
+  if (!t) return null;
   if (ageMin >= staleMinutes) {
     return `облако до ${t} · откройте Mi Fitness`;
   }
   return `облако ${t}`;
 }
 
+/** Xiaomi cloud freshness for steps (upload time), or null. */
+export function stepsCloudHint(day, opts = {}) {
+  return cloudFreshnessHint(day?.steps_updated_at || day?.steps_sample_at, opts);
+}
+
 /**
  * Build Mi Fitness–style health tiles from a day snapshot.
  * Only metrics we actually collect; empty tiles still appear so the grid stays stable.
+ * When present, each tile prefers the latest reading time over a bare date label.
  */
 export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}) {
   const day = d || {};
@@ -549,10 +589,20 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
     : null;
 
   const hr = day.heart_rate || null;
+  const hrLatest = hr?.latest ?? null;
+  const hrClock = formatMetricClock(hr?.sample_at || hr?.updated_at);
+  const hrCloud = cloudFreshnessHint(hr?.updated_at || hr?.sample_at);
   const bp = latestBpReading(day.bp);
+  const bpClock = formatMetricClock(bp?.measured_at);
   const bc = day.body_composition;
   const weightVal = bc?.weight_kg ?? day.weight_kg ?? null;
-  const workouts = Array.isArray(day.workouts) ? day.workouts : [];
+  const weightClock = formatMetricClock(bc?.measured_at || day.weight_measured_at);
+  const workouts = Array.isArray(day.workouts) ? [...day.workouts] : [];
+  workouts.sort((a, b) => parseMetricInstant(b?.start_at) - parseMetricInstant(a?.start_at));
+  const lastWorkout = workouts[0] || null;
+  const workoutClock = formatMetricClock(lastWorkout?.start_at);
+  const wakeClock = formatMetricClock(day.sleep_wake_at);
+  const bedClock = formatMetricClock(day.sleep_bed_at);
 
   const stamp = dateLabel || "";
 
@@ -563,7 +613,10 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
       title: "Сон",
       value: sleepH || "Нет данных",
       sub: sleepH
-        ? [stamp, quality].filter(Boolean).join(" · ")
+        ? [
+          wakeClock ? `подъём ${wakeClock}` : (bedClock ? `отбой ${bedClock}` : stamp),
+          quality,
+        ].filter(Boolean).join(" · ")
         : (miConnected ? "Наденьте устройство на ночь" : "Нет данных Mi Fitness"),
       empty: !sleepH,
       viz: sleepH ? "sleep-scale" : "none",
@@ -588,9 +641,16 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
       id: "heart",
       tone: "heart",
       title: "Пульс",
-      value: hr?.avg != null ? `${hr.avg}` : "Нет данных",
+      value: hrLatest != null ? String(hrLatest) : (hr?.avg != null ? String(hr.avg) : "Нет данных"),
       sub: hr
-        ? [`уд/мин`, stamp, hr.samples != null ? `${hr.samples} зам.` : null].filter(Boolean).join(" · ")
+        ? [
+          "уд/мин",
+          hrClock || hrCloud || stamp,
+          hrLatest != null && hr?.avg != null && Number(hr.avg) !== Number(hrLatest)
+            ? `ср. ${hr.avg}`
+            : null,
+          hr?.samples != null ? `${hr.samples} зам.` : null,
+        ].filter(Boolean).join(" · ")
         : "Нет данных Mi Fitness",
       empty: !hr,
       viz: hr ? "range" : "none",
@@ -607,10 +667,14 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
       tone: "activity",
       title: "Активность",
       value: day.steps_calories != null ? `${day.steps_calories}` : "Нет данных",
-      sub: day.steps_calories != null
-        ? ["ккал", distKm != null ? `${distKm} км` : null, workouts.length ? `трен. ${workouts.length}` : null]
-          .filter(Boolean).join(" · ")
-        : (workouts.length ? `Тренировок ${workouts.length}` : "Нет данных"),
+      sub: day.steps_calories != null || workouts.length
+        ? [
+          day.steps_calories != null ? "ккал" : null,
+          distKm != null ? `${distKm} км` : null,
+          workouts.length ? `трен. ${workouts.length}` : null,
+          stepsCloudHint(day) || workoutClock || stamp,
+        ].filter(Boolean).join(" · ")
+        : "Нет данных",
       empty: day.steps_calories == null && !workouts.length,
       viz: day.steps_calories != null ? "progress" : "none",
       vizData: {
@@ -627,8 +691,11 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
       title: "Давление",
       value: bp ? `${bp.systolic}/${bp.diastolic}` : "Нет данных",
       sub: bp
-        ? [bp.pulse != null ? `пульс ${bp.pulse}` : null, stamp, (day.bp || []).length > 1 ? `${day.bp.length} зам.` : null]
-          .filter(Boolean).join(" · ")
+        ? [
+          bp.pulse != null ? `пульс ${bp.pulse}` : null,
+          bpClock || stamp,
+          (day.bp || []).length > 1 ? `${day.bp.length} зам.` : null,
+        ].filter(Boolean).join(" · ")
         : "Измерьте или подключите MedM",
       empty: !bp,
       viz: bp ? "bp-mark" : "none",
@@ -644,7 +711,7 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
       title: "Вес",
       value: weightVal != null ? String(weightVal) : "Нет данных",
       sub: weightVal != null
-        ? [bc?.bmi != null ? `ИМТ ${bc.bmi}` : "кг", stamp].filter(Boolean).join(" · ")
+        ? [bc?.bmi != null ? `ИМТ ${bc.bmi}` : "кг", weightClock || stamp].filter(Boolean).join(" · ")
         : "Встаньте на весы Xiaomi",
       empty: weightVal == null,
       viz: weightVal != null && bc?.body_score != null ? "progress" : "none",
@@ -661,8 +728,9 @@ export function buildHealthTiles(d, { miConnected = false, dateLabel = "" } = {}
       value: workouts.length ? String(workouts.length) : "Нет данных",
       sub: workouts.length
         ? [
-          workouts[0]?.name || "Тренировка",
-          workouts[0]?.duration_min != null ? `${workouts[0].duration_min} мин` : null,
+          lastWorkout?.name || "Тренировка",
+          lastWorkout?.duration_min != null ? `${lastWorkout.duration_min} мин` : null,
+          workoutClock,
         ].filter(Boolean).join(" · ")
         : "Пока без тренировок",
       empty: !workouts.length,

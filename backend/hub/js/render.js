@@ -1,6 +1,7 @@
 import {
   MEAL_RU,
   buildHealthTiles,
+  formatMetricClock,
   formatSleepDuration,
   hasManualLocks,
   latestBpReading,
@@ -9,6 +10,7 @@ import {
   nutritionTotals,
   sleepQualityLabel,
   sortBpNewestFirst,
+  stepsCloudHint,
   weekGoalStats,
   syncTone,
 } from "./logic.js";
@@ -134,6 +136,8 @@ export function renderHealthDetail(id, d) {
     body = detailRows([
       ["Длительность", formatSleepDuration(d.sleep_min)],
       ["Оценка", q],
+      ["Отбой", formatMetricClock(d.sleep_bed_at)],
+      ["Подъём", formatMetricClock(d.sleep_wake_at)],
       ["Глубокий", d.sleep_deep_min != null ? `${d.sleep_deep_min} мин` : null],
       ["Лёгкий", d.sleep_light_min != null ? `${d.sleep_light_min} мин` : null],
       ["REM", d.sleep_rem_min != null ? `${d.sleep_rem_min} мин` : null],
@@ -146,11 +150,15 @@ export function renderHealthDetail(id, d) {
       ["Шаги", d.steps],
       ["Дистанция", distKm],
       ["Ккал активности", d.steps_calories],
+      ["Последний бакет", formatMetricClock(d.steps_sample_at)],
+      ["Облако Xiaomi", stepsCloudHint(d) || formatMetricClock(d.steps_updated_at)],
       ["Источник", "Mi Fitness"],
     ]);
   } else if (id === "heart") {
     const hr = d.heart_rate || {};
     body = detailRows([
+      ["Последний", hr.latest != null ? `${hr.latest} уд/мин` : null],
+      ["Время замера", formatMetricClock(hr.sample_at || hr.updated_at)],
       ["Средний", hr.avg != null ? `${hr.avg} уд/мин` : null],
       ["Минимум", hr.min != null ? `${hr.min}` : null],
       ["Максимум", hr.max != null ? `${hr.max}` : null],
@@ -163,11 +171,13 @@ export function renderHealthDetail(id, d) {
       ["Ккал", d.steps_calories],
       ["Дистанция", distKm],
       ["Шаги", d.steps],
+      ["Облако Xiaomi", stepsCloudHint(d) || formatMetricClock(d.steps_updated_at)],
       ["Тренировок", workouts.length || null],
     ]);
     if (workouts.length) {
       body += `<ul class="list compact">${workouts.map((w) => {
         const sub = [
+          formatMetricClock(w.start_at),
           w.duration_min && `${w.duration_min} мин`,
           w.distance_m && `${(Number(w.distance_m) / 1000).toFixed(1)} км`,
           w.calories && `${w.calories} ккал`,
@@ -190,6 +200,7 @@ export function renderHealthDetail(id, d) {
     })();
     body = detailRows([
       ["Последнее", bp ? `${bp.systolic}/${bp.diastolic}` : null],
+      ["Время", formatMetricClock(bp?.measured_at)],
       ["Пульс", bp?.pulse],
       ["Среднее 7д", avg ? `${avg.systolic}/${avg.diastolic}` : null],
       ["Замеров сегодня", (d.bp || []).length || null],
@@ -197,8 +208,7 @@ export function renderHealthDetail(id, d) {
     const list = sortBpNewestFirst(d.bp);
     if (list.length) {
       body += `<ul class="list compact">${list.map((r) => {
-        const t = String(r.measured_at || "");
-        const hh = t.includes("T") ? t.split("T")[1].slice(0, 5) : "";
+        const hh = formatMetricClock(r.measured_at) || "";
         return `<li><span>${r.systolic}/${r.diastolic}${r.pulse ? ` · ${r.pulse}` : ""}${hh ? ` · ${hh}` : ""}${r.source ? ` · ${escapeHtml(r.source)}` : ""}</span></li>`;
       }).join("")}</ul>`;
     }
@@ -207,6 +217,7 @@ export function renderHealthDetail(id, d) {
     const weightVal = bc?.weight_kg ?? d.weight_kg;
     body = detailRows([
       ["Вес", weightVal != null ? `${weightVal} кг` : null],
+      ["Время", formatMetricClock(bc?.measured_at || d.weight_measured_at)],
       ["ИМТ", bc?.bmi],
       ["Жир", bc?.body_fat_pct != null ? `${bc.body_fat_pct}%` : null],
       ["Мышцы", bc?.muscle_kg != null ? `${bc.muscle_kg} кг` : null],
@@ -225,6 +236,7 @@ export function renderHealthDetail(id, d) {
     } else {
       body = `<ul class="list">${workouts.map((w) => {
         const sub = [
+          formatMetricClock(w.start_at),
           w.duration_min && `${w.duration_min} мин`,
           w.distance_m && `${(Number(w.distance_m) / 1000).toFixed(1)} км`,
           w.calories && `${w.calories} ккал`,
