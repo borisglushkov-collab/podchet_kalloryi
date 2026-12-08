@@ -374,3 +374,30 @@ def test_normalize_empty_fatsecret_and_workouts_clear_stale():
     assert snap["nutrition"]["meals"] == []
     assert snap["workouts"] == []
     assert snap["weight"] is None
+
+
+def test_failed_mi_fitness_fetch_omits_sleep_and_workouts():
+    """A raised cloud error must not look like a successful empty record list."""
+    import asyncio
+
+    from xiaomi_fitness import MiFitnessClient
+
+    client = MiFitnessClient.__new__(MiFitnessClient)
+
+    async def fetch_key(key, start_date, end_date):
+        if key == "sleep":
+            raise RuntimeError("cloud failed")
+        if key == "weight":
+            return []
+        return [{"marker": key}]
+
+    async def fetch_sport_records(start_date, end_date, limit=50):
+        raise RuntimeError("sport failed")
+
+    client.fetch_key = fetch_key
+    client.fetch_sport_records = fetch_sport_records
+    result = asyncio.run(client.get_day_summary(date(2026, 12, 8)))
+    assert "sleep" not in result
+    assert "workouts" not in result
+    assert result["weight"] == []
+    assert result["steps"] == [{"marker": "steps"}]

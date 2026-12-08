@@ -775,6 +775,8 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
         snap["activity"] = {"steps": step_totals["count"], "source": "mi_fitness"}
 
     # Sleep — pick the night ending on target_date (do not sum two nights).
+    # None means this payload had no night (empty cloud list, or records that
+    # belong to another wake-up day). Merge keeps a night already saved.
     if "sleep" in raw:
         sleep = _pick_sleep_for_day(raw.get("sleep") or [], target_date)
         if sleep:
@@ -931,7 +933,8 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
                 hr_out["updated_at"] = updated_at
             snap["heart_rate"] = hr_out
 
-    # Workouts key is always set by Mi Fitness day summary (may be empty).
+    # Present when the sport fetch ran, including a successful empty list.
+    # Merge keeps saved workouts when this list is empty.
     if "workouts" in raw:
         workouts = [_normalize_workout(w) for w in (raw.get("workouts") or [])]
         workouts.sort(key=lambda w: str(w.get("start_at") or ""), reverse=True)
