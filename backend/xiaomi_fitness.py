@@ -248,15 +248,15 @@ class MiFitnessClient:
                 result[key] = items
                 logger.info("Mi Fitness %s (%s): %d items", key, target_date.isoformat(), len(items))
             except Exception as exc:
+                # Leave the key out. [] means "cloud returned no records"; a failed
+                # call is unknown and must not clear a night or workout already saved.
                 logger.warning("Mi Fitness fetch %s (%s) failed: %s", key, target_date.isoformat(), exc)
-                result[key] = []
 
         try:
             result["workouts"] = await self.fetch_sport_records(target_date, target_date)
             logger.info("Mi Fitness workouts (%s): %d items", target_date.isoformat(), len(result["workouts"]))
         except Exception as exc:
             logger.warning("Mi Fitness workouts (%s) failed: %s", target_date.isoformat(), exc)
-            result["workouts"] = []
 
         return result
 
@@ -268,5 +268,4 @@ class MiFitnessClient:
                 result[key] = items
             except Exception as exc:
                 logger.warning("Mi Fitness range fetch %s: %s", key, exc)
-                result[key] = []
         return result
