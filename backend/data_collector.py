@@ -6,6 +6,7 @@ Runs as an asyncio background task inside the FastAPI lifespan.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ from zoneinfo import ZoneInfo
 from food_qty import quantity_fields
 from health_day_store import day_store
 from xiaomi_auth import XiaomiTokens, login_xiaomi
-from xiaomi_fitness import MiFitnessClient
+from xiaomi_fitness import MiFitnessClient, format_mi_failure
 from xiaomi_home import XiaomiHomeClient
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,11 @@ _last_result: dict[str, Any] = {}
 _last_error: str | None = None
 _last_sources: dict[str, Any] = {}
 _running = False
+# One collect at a time (scheduler, «Обновить», previous day). A second run for
+# the same day reuses the in-flight result; a different day waits.
+_collect_lock: asyncio.Lock | None = None
+_collect_guard: asyncio.Lock | None = None
+_collect_inflight: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
 
 def _connection_status() -> dict[str, Any]:
@@ -768,6 +774,7 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
     snap: dict[str, Any] = {"date": target_date.isoformat()}
 
     # Steps — Mi Fitness uploads incremental buckets or cumulative daily totals.
+    # A failed fetch omits this key. Do not write a zero; merge keeps the last count.
     steps_list = raw.get("steps") or []
     step_totals = _aggregate_steps_for_day(steps_list, target_date)
     if step_totals:
@@ -882,6 +889,7 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
         snap["weight"] = None
 
     # Heart rate — value has {"bpm": 70, "type": 0}; keep day stats + latest sample.
+    # A failed fetch omits this key, so the last saved pulse is left untouched.
     hr_list = list(raw.get("heart_rate") or [])
     if hr_list:
         samples: list[dict[str, Any]] = []
@@ -1122,7 +1130,74 @@ async def debug_steps_for_date(target_date: date) -> dict[str, Any]:
     return out
 
 
+def _collect_locks() -> tuple[asyncio.Lock, asyncio.Lock]:
+    global _collect_lock, _collect_guard
+    if _collect_lock is None:
+        _collect_lock = asyncio.Lock()
+    if _collect_guard is None:
+        _collect_guard = asyncio.Lock()
+    return _collect_lock, _collect_guard
+
+
+def _reject_inflight(fut: asyncio.Future[dict[str, Any]], exc: BaseException) -> None:
+    if not fut.done():
+        fut.set_exception(exc)
+    # Mark the error retrieved so a collect with no waiter does not log
+    # "Future exception was never retrieved". Waiters still receive it.
+    try:
+        fut.exception()
+    except asyncio.CancelledError:
+        pass
+
+
 async def collect_for_date(target_date: date | None = None) -> dict[str, Any]:
+    """Collect one day without overlapping another collect's Xiaomi calls.
+
+    The scheduler, manual collect-now and the previous-day pass all come
+    through here. The same day reuses the run already in flight and returns
+    that snapshot; a different day waits until the current run finishes.
+    """
+    day = target_date or user_local_date()
+    key = day.isoformat()
+    lock, guard = _collect_locks()
+    async with guard:
+        inflight = _collect_inflight.get(key)
+        if inflight is None:
+            inflight = asyncio.get_running_loop().create_future()
+            _collect_inflight[key] = inflight
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        logger.info("Collect %s reuses the in-flight collection", key)
+        return await asyncio.shield(inflight)
+
+    try:
+        if lock.locked():
+            logger.info("Collect %s waiting for the current collection to finish", key)
+        async with lock:
+            result = await _collect_for_date_unlocked(day)
+        if not inflight.done():
+            try:
+                inflight.set_result(copy.deepcopy(result))
+            except Exception:
+                inflight.set_result(result)
+        return result
+    except asyncio.CancelledError:
+        _reject_inflight(inflight, RuntimeError(f"collection for {key} was cancelled"))
+        raise
+    except Exception as exc:
+        _reject_inflight(inflight, exc)
+        raise
+    finally:
+        if not inflight.done():
+            _reject_inflight(inflight, RuntimeError(f"collection for {key} ended without a result"))
+        # Pop without awaiting so a cancellation cannot leave this day registered.
+        if _collect_inflight.get(key) is inflight:
+            del _collect_inflight[key]
+
+
+async def _collect_for_date_unlocked(target_date: date | None = None) -> dict[str, Any]:
     """Collect from each source independently. Xiaomi is optional."""
     global _last_result, _last_error, _last_sources
 
@@ -1144,8 +1219,8 @@ async def collect_for_date(target_date: date | None = None) -> dict[str, Any]:
                 "sleep_picked": _pick_sleep_for_day(sleep_raw, day) is not None,
             }
         except Exception as exc:
-            logger.error("Mi Fitness API error: %s", exc)
-            sources["mi_fitness"] = {"ok": False, "error": str(exc)}
+            logger.error("Mi Fitness API error (%s): %s", day.isoformat(), format_mi_failure(exc))
+            sources["mi_fitness"] = {"ok": False, "error": format_mi_failure(exc)}
             raw = {}
         try:
             home_client = XiaomiHomeClient(tokens, region=_REGION)

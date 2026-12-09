@@ -241,6 +241,36 @@ def test_empty_mi_fitness_payload_keeps_saved_sleep_and_workouts():
     assert merged["nutrition"]["calories"] == 640
 
 
+def test_merge_keeps_steps_and_heart_rate_when_fetch_failed():
+    """A failed Mi Fitness fetch omits steps and pulse; the last good values stay."""
+    from datetime import date
+
+    from data_collector import _normalize_snapshot
+
+    existing = {
+        "date": "2026-12-09",
+        "steps": {"count": 8500, "distance_m": 5000, "calories": 300, "source": "mi_fitness"},
+        "activity": {"steps": 8500, "source": "mi_fitness"},
+        "heart_rate": {"avg": 72, "min": 55, "max": 120, "latest": 68, "samples": 10},
+        "sleep": {"total_min": 410, "deep_min": 80},
+        "workouts": [{"name": "Ходьба", "duration_min": 30, "source": "mi_fitness"}],
+    }
+    incoming = _normalize_snapshot(
+        {"sleep": [], "workouts": [], "weight": []},
+        date(2026, 12, 9),
+    )
+    assert "steps" not in incoming
+    assert "heart_rate" not in incoming
+    assert "activity" not in incoming
+    merged = merge_snapshots(existing, incoming)
+    assert merged["steps"]["count"] == 8500
+    assert merged["activity"]["steps"] == 8500
+    assert merged["heart_rate"]["latest"] == 68
+    assert merged["heart_rate"]["avg"] == 72
+    assert merged["sleep"]["total_min"] == 410
+    assert merged["workouts"][0]["name"] == "Ходьба"
+
+
 def test_merge_mi_fitness_steps_replace_higher_stale():
     existing = {
         "date": "2026-08-27",
