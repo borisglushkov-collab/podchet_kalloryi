@@ -6,6 +6,7 @@ Runs as an asyncio background task inside the FastAPI lifespan.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -14,9 +15,10 @@ from typing import Any
 
 from zoneinfo import ZoneInfo
 
+from food_qty import quantity_fields
 from health_day_store import day_store
 from xiaomi_auth import XiaomiTokens, login_xiaomi
-from xiaomi_fitness import MiFitnessClient
+from xiaomi_fitness import MiFitnessClient, format_mi_failure
 from xiaomi_home import XiaomiHomeClient
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,11 @@ _last_result: dict[str, Any] = {}
 _last_error: str | None = None
 _last_sources: dict[str, Any] = {}
 _running = False
+# One collect at a time (scheduler, «Обновить», previous day). A second run for
+# the same day reuses the in-flight result; a different day waits.
+_collect_lock: asyncio.Lock | None = None
+_collect_guard: asyncio.Lock | None = None
+_collect_inflight: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
 
 def _connection_status() -> dict[str, Any]:
@@ -76,10 +83,18 @@ def _connection_status() -> dict[str, Any]:
         medm_ok = bool(creds and creds[0])
     except Exception:
         medm_ok = False
+    picooc_ok = False
+    try:
+        from picooc_client import is_connected as picooc_connected
+
+        picooc_ok = bool(picooc_connected())
+    except Exception:
+        picooc_ok = False
     return {
         "xiaomi": {"connected": xiaomi_ok},
         "fatsecret": {"connected": fatsecret_ok},
         "medm": {"connected": medm_ok},
+        "picooc": {"connected": picooc_ok},
     }
 
 
@@ -361,6 +376,26 @@ def _sleep_session(item: dict[str, Any]) -> dict[str, Any] | None:
         if bed_date is None:
             bed_date = datetime.fromtimestamp(device_bed_ts, tz=timezone.utc).astimezone(_USER_TZ).date()
 
+    # Clock labels: prefer device window, else bout bedtime/wake_up_time.
+    label_bed_ts = device_bed_ts
+    label_wake_ts = device_wake_ts
+    if label_bed_ts is None and bt:
+        try:
+            bt_i = int(bt)
+            if bt_i > 1_000_000_000_000:
+                bt_i //= 1000
+            label_bed_ts = bt_i
+        except (TypeError, ValueError):
+            label_bed_ts = None
+    if label_wake_ts is None and wt:
+        try:
+            wt_i = int(wt)
+            if wt_i > 1_000_000_000_000:
+                wt_i //= 1000
+            label_wake_ts = wt_i
+        except (TypeError, ValueError):
+            label_wake_ts = None
+
     out = {
         "total_min": asleep_min,
         "deep_min": deep,
@@ -369,8 +404,11 @@ def _sleep_session(item: dict[str, Any]) -> dict[str, Any] | None:
         "avg_hr": avg_hr,
         "wake_date": wake_date,
         "bed_date": bed_date,
+        # Keep device_* for fragment merge only (exact Xiaomi device window).
         "device_bed_ts": device_bed_ts,
         "device_wake_ts": device_wake_ts,
+        "label_bed_ts": label_bed_ts,
+        "label_wake_ts": label_wake_ts,
     }
     if in_bed_min and in_bed_min != asleep_min:
         out["in_bed_min"] = in_bed_min
@@ -393,15 +431,23 @@ def _merge_sleep_sessions(parts: list[dict[str, Any]]) -> dict[str, Any]:
     rem = sum(int(s.get("rem_min") or 0) for s in parts)
     in_beds = [int(s["in_bed_min"]) for s in parts if s.get("in_bed_min") is not None]
     hrs = [int(s["avg_hr"]) for s in parts if s.get("avg_hr") is not None]
+    bed_ts_vals = [int(s["device_bed_ts"]) for s in parts if s.get("device_bed_ts") is not None]
+    wake_ts_vals = [int(s["device_wake_ts"]) for s in parts if s.get("device_wake_ts") is not None]
+    label_bed_vals = [int(s["label_bed_ts"]) for s in parts if s.get("label_bed_ts") is not None]
+    label_wake_vals = [int(s["label_wake_ts"]) for s in parts if s.get("label_wake_ts") is not None]
+    # Prefer calendar dates from the longest bout when merging fragments.
+    anchor = max(parts, key=lambda s: int(s.get("total_min") or 0))
     out: dict[str, Any] = {
         "total_min": total,
         "deep_min": deep,
         "light_min": light,
         "rem_min": rem,
-        "wake_date": parts[0].get("wake_date"),
-        "bed_date": parts[0].get("bed_date"),
-        "device_bed_ts": parts[0].get("device_bed_ts"),
-        "device_wake_ts": parts[0].get("device_wake_ts"),
+        "wake_date": anchor.get("wake_date"),
+        "bed_date": anchor.get("bed_date"),
+        "device_bed_ts": min(bed_ts_vals) if bed_ts_vals else None,
+        "device_wake_ts": max(wake_ts_vals) if wake_ts_vals else None,
+        "label_bed_ts": min(label_bed_vals) if label_bed_vals else None,
+        "label_wake_ts": max(label_wake_vals) if label_wake_vals else None,
     }
     if in_beds:
         out["in_bed_min"] = max(in_beds)
@@ -453,6 +499,12 @@ def _pick_sleep_for_day(sleep_list: list[dict[str, Any]], target_date: date) -> 
             out["avg_hr"] = best["avg_hr"]
         if best.get("in_bed_min") is not None:
             out["in_bed_min"] = int(best["in_bed_min"])
+        bed_at = _ts_to_iso(best.get("label_bed_ts") or best.get("device_bed_ts"))
+        wake_at = _ts_to_iso(best.get("label_wake_ts") or best.get("device_wake_ts"))
+        if bed_at:
+            out["bed_at"] = bed_at
+        if wake_at:
+            out["wake_at"] = wake_at
         return out
 
     def _best(pool: list[dict[str, Any]]) -> dict[str, Any]:
@@ -514,10 +566,36 @@ def _aggregate_metric_values(values: list[int]) -> int:
     return total_sum
 
 
-def _aggregate_steps_for_day(steps_list: list[dict[str, Any]], target_date: date) -> dict[str, int] | None:
+def _ts_to_iso(ts: int | float | None, zone_offset: int | None = None) -> str | None:
+    """Format a unix timestamp as ISO in the record's zone (fallback Europe/Moscow)."""
+    if ts is None:
+        return None
+    try:
+        ts_i = int(ts)
+        if ts_i > 1_000_000_000_000:
+            ts_i //= 1000
+        if ts_i <= 0:
+            return None
+        instant = datetime.fromtimestamp(ts_i, tz=timezone.utc)
+        if zone_offset is not None:
+            local = instant + timedelta(seconds=int(zone_offset))
+            # Keep offset in the string for clients.
+            sign = "+" if int(zone_offset) >= 0 else "-"
+            off = abs(int(zone_offset))
+            hh, mm = divmod(off // 60, 60)
+            return f"{local.strftime('%Y-%m-%dT%H:%M:%S')}{sign}{hh:02d}:{mm:02d}"
+        return instant.astimezone(_USER_TZ).isoformat()
+    except (OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _aggregate_steps_for_day(steps_list: list[dict[str, Any]], target_date: date) -> dict[str, Any] | None:
     iso = target_date.isoformat()
     # Dedupe by timestamp — Xiaomi sometimes repeats the same minute bucket.
     by_ts: dict[int, dict[str, int]] = {}
+    max_update_ts = 0
+    max_sample_ts = 0
+    zone_offset: int | None = None
     for item in steps_list:
         if _step_record_date(item) != iso:
             continue
@@ -538,18 +616,40 @@ def _aggregate_steps_for_day(steps_list: list[dict[str, Any]], target_date: date
                 "distance": max(prev["distance"], distance),
                 "calories": max(prev["calories"], calories),
             }
+        if ts > max_sample_ts:
+            max_sample_ts = ts
+        try:
+            upd = int(item.get("update_time") or 0)
+        except (TypeError, ValueError):
+            upd = 0
+        if upd > max_update_ts:
+            max_update_ts = upd
+        if zone_offset is None and item.get("zone_offset") is not None:
+            try:
+                zone_offset = int(item.get("zone_offset"))
+            except (TypeError, ValueError):
+                zone_offset = None
     if not by_ts:
         return None
     buckets = [by_ts[ts] for ts in sorted(by_ts)]
     step_vals = [b["steps"] for b in buckets if b["steps"] > 0]
     dist_vals = [b["distance"] for b in buckets if b["distance"] > 0]
     cal_vals = [b["calories"] for b in buckets if b["calories"] > 0]
-    return {
+    out: dict[str, Any] = {
         "count": _aggregate_metric_values(step_vals),
         "distance_m": _aggregate_metric_values(dist_vals),
         "calories": _aggregate_metric_values(cal_vals),
         "source": "mi_fitness",
+        "samples": len(buckets),
     }
+    # Prefer Xiaomi upload time so hub can warn when the watch stopped syncing.
+    updated_at = _ts_to_iso(max_update_ts or max_sample_ts, zone_offset)
+    sample_at = _ts_to_iso(max_sample_ts, zone_offset)
+    if updated_at:
+        out["updated_at"] = updated_at
+    if sample_at:
+        out["sample_at"] = sample_at
+    return out
 
 
 def _meal_type_key(raw: str | None) -> str:
@@ -563,9 +663,12 @@ def _normalize_food_entry(entry: dict[str, Any]) -> dict[str, Any]:
     protein = round(float(entry.get("protein") or 0), 1)
     fat = round(float(entry.get("fat") or 0), 1)
     carbs = round(float(entry.get("carbs") or 0), 1)
-    return {
+    qty = quantity_fields(entry)
+    units = float(qty.get("units") or entry.get("grams") or 0)
+    row = {
         "name": str(entry.get("name") or "").strip(),
-        "grams": round(float(entry.get("grams") or 0), 1),
+        # Keep FatSecret unit precision (1.23 servings → 123 г, not 1.2).
+        "grams": round(units, 3),
         "calories": round(float(entry.get("calories") or 0), 1),
         "protein": protein,
         "fat": fat,
@@ -573,7 +676,17 @@ def _normalize_food_entry(entry: dict[str, Any]) -> dict[str, Any]:
         "protein_g": protein,
         "fat_g": fat,
         "carbs_g": carbs,
+        "units": qty["units"],
+        "qty_label": qty["qty_label"],
+        "qty_is_servings": qty["qty_is_servings"],
     }
+    if qty.get("grams_estimated") is not None:
+        row["grams_estimated"] = qty["grams_estimated"]
+    if qty.get("serving_description"):
+        row["serving_description"] = qty["serving_description"]
+    if entry.get("metric_serving_grams") not in (None, "", 0, 0.0):
+        row["metric_serving_grams"] = float(entry["metric_serving_grams"])
+    return row
 
 
 def _filter_medm_for_date(readings: list[dict[str, Any]], target_date: date) -> list[dict[str, Any]]:
@@ -661,6 +774,7 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
     snap: dict[str, Any] = {"date": target_date.isoformat()}
 
     # Steps — Mi Fitness uploads incremental buckets or cumulative daily totals.
+    # A failed fetch omits this key. Do not write a zero; merge keeps the last count.
     steps_list = raw.get("steps") or []
     step_totals = _aggregate_steps_for_day(steps_list, target_date)
     if step_totals:
@@ -668,6 +782,8 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
         snap["activity"] = {"steps": step_totals["count"], "source": "mi_fitness"}
 
     # Sleep — pick the night ending on target_date (do not sum two nights).
+    # None means this payload had no night (empty cloud list, or records that
+    # belong to another wake-up day). Merge keeps a night already saved.
     if "sleep" in raw:
         sleep = _pick_sleep_for_day(raw.get("sleep") or [], target_date)
         if sleep:
@@ -675,8 +791,12 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
         else:
             snap["sleep"] = None
 
-    # Weight from Xiaomi Home scale (body composition) — newest reading of the day.
+    # Weight / body composition — pick newest reading of the day across scale sources.
+    weight_candidates: list[dict[str, Any]] = []
+    had_explicit_scale_day = False
+
     if "weight_home" in raw:
+        had_explicit_scale_day = True
         home_weight = list(raw.get("weight_home") or [])
         home_weight.sort(key=_record_timestamp, reverse=True)
         if home_weight:
@@ -685,10 +805,11 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
             w = bd.get("weight")
             if w is not None:
                 try:
-                    snap["weight"] = {
+                    cand: dict[str, Any] = {
                         "kg": round(float(w), 1),
                         "source": "xiaomi_home",
                         "measured_at": _measured_at_iso(latest_hw),
+                        "_ts": _record_timestamp(latest_hw),
                     }
                     for field in (
                         "bmi", "bodyFat", "muscle", "water", "bone", "visceralFat",
@@ -696,55 +817,136 @@ def _normalize_snapshot(raw: dict[str, Any], target_date: date) -> dict[str, Any
                     ):
                         val = bd.get(field)
                         if val is not None:
-                            snap["weight"][field] = round(float(val), 1)
+                            cand[field] = round(float(val), 1)
+                    weight_candidates.append(cand)
                 except (ValueError, TypeError):
                     pass
-        else:
-            # Explicit empty day from scale fetch — clear stale weight on merge.
-            snap["weight"] = None
 
-    # Weight from Mi Fitness (fallback if no Xiaomi Home data)
+    if "weight_picooc" in raw:
+        had_explicit_scale_day = True
+        for row in list(raw.get("weight_picooc") or []):
+            try:
+                kg = float(row.get("weight") or row.get("kg"))
+            except (TypeError, ValueError):
+                continue
+            if kg <= 0:
+                continue
+            cand = {
+                "kg": round(kg, 1),
+                "source": str(row.get("source") or "picooc"),
+                "measured_at": row.get("measured_at") or _measured_at_iso(row),
+                "_ts": _record_timestamp(row),
+            }
+            for src, dst in (
+                ("bmi", "bmi"),
+                ("bodyFat", "bodyFat"),
+                ("muscle", "muscle"),
+                ("water", "water"),
+                ("bone", "bone"),
+                ("visceralFat", "visceralFat"),
+                ("bodyAge", "bodyAge"),
+                ("bmr", "bmr"),
+                ("bodyScore", "bodyScore"),
+                ("heartRate", "heartRate"),
+                ("skeletalMuscle", "skeletalMuscle"),
+                ("protein", "protein"),
+            ):
+                val = row.get(src)
+                if val is not None:
+                    try:
+                        cand[dst] = round(float(val), 1)
+                    except (TypeError, ValueError):
+                        pass
+            weight_candidates.append(cand)
+
     weight_list = list(raw.get("weight") or [])
-    if weight_list and "weight" not in snap:
+    if weight_list:
         weight_list.sort(key=_record_timestamp, reverse=True)
         latest_item = weight_list[0]
         latest_v = _parse_value(latest_item)
         w = latest_v.get("weight")
         if w is not None:
             try:
-                snap["weight"] = {
+                cand = {
                     "kg": round(float(w), 1),
+                    "source": "mi_fitness",
                     "measured_at": _measured_at_iso(latest_item),
+                    "_ts": _record_timestamp(latest_item),
                 }
                 bmi = latest_v.get("bmi")
                 if bmi:
-                    snap["weight"]["bmi"] = round(float(bmi), 1)
+                    cand["bmi"] = round(float(bmi), 1)
+                weight_candidates.append(cand)
             except (ValueError, TypeError):
                 pass
 
-    # Heart rate — value has {"bpm": 70, "type": 0}
-    hr_list = raw.get("heart_rate") or []
+    if weight_candidates:
+        best = max(weight_candidates, key=lambda c: float(c.get("_ts") or 0))
+        best.pop("_ts", None)
+        snap["weight"] = best
+    elif had_explicit_scale_day:
+        # Explicit empty day from Xiaomi/Picooc fetch — clear stale weight on merge.
+        snap["weight"] = None
+
+    # Heart rate — value has {"bpm": 70, "type": 0}; keep day stats + latest sample.
+    # A failed fetch omits this key, so the last saved pulse is left untouched.
+    hr_list = list(raw.get("heart_rate") or [])
     if hr_list:
-        vals = []
+        samples: list[dict[str, Any]] = []
         for item in hr_list:
             v = _parse_value(item)
             bpm = v.get("bpm")
-            if bpm is not None:
+            if bpm is None:
+                continue
+            try:
+                bpm_i = int(bpm)
+            except (ValueError, TypeError):
+                continue
+            try:
+                ts = int(item.get("time") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            try:
+                upd = int(item.get("update_time") or 0)
+            except (TypeError, ValueError):
+                upd = 0
+            zone: int | None = None
+            if item.get("zone_offset") is not None:
                 try:
-                    vals.append(int(bpm))
-                except (ValueError, TypeError):
-                    pass
-        if vals:
-            snap["heart_rate"] = {
+                    zone = int(item.get("zone_offset"))
+                except (TypeError, ValueError):
+                    zone = None
+            samples.append({"bpm": bpm_i, "time": ts, "update_time": upd, "zone_offset": zone})
+        if samples:
+            samples.sort(key=lambda s: int(s.get("time") or 0))
+            vals = [int(s["bpm"]) for s in samples]
+            latest = samples[-1]
+            max_upd = max((int(s.get("update_time") or 0) for s in samples), default=0)
+            zone = next(
+                (s["zone_offset"] for s in reversed(samples) if s.get("zone_offset") is not None),
+                None,
+            )
+            hr_out: dict[str, Any] = {
                 "avg": round(sum(vals) / len(vals)),
                 "min": min(vals),
                 "max": max(vals),
                 "samples": len(vals),
+                "latest": int(latest["bpm"]),
             }
+            sample_at = _ts_to_iso(latest.get("time"), zone)
+            updated_at = _ts_to_iso(max_upd or latest.get("time"), zone)
+            if sample_at:
+                hr_out["sample_at"] = sample_at
+            if updated_at:
+                hr_out["updated_at"] = updated_at
+            snap["heart_rate"] = hr_out
 
-    # Workouts key is always set by Mi Fitness day summary (may be empty).
+    # Present when the sport fetch ran, including a successful empty list.
+    # Merge keeps saved workouts when this list is empty.
     if "workouts" in raw:
-        snap["workouts"] = [_normalize_workout(w) for w in (raw.get("workouts") or [])]
+        workouts = [_normalize_workout(w) for w in (raw.get("workouts") or [])]
+        workouts.sort(key=lambda w: str(w.get("start_at") or ""), reverse=True)
+        snap["workouts"] = workouts
 
     # Blood pressure from Mi Fitness (MedM overwrites below when present).
     bp_list = list(raw.get("blood_pressure") or [])
@@ -890,7 +1092,112 @@ async def debug_sleep_for_date(target_date: date) -> dict[str, Any]:
     return out
 
 
+async def debug_steps_for_date(target_date: date) -> dict[str, Any]:
+    """Fetch raw Mi Fitness step buckets and aggregation diagnostics (no store writes)."""
+    out: dict[str, Any] = {"date": target_date.isoformat(), "connected": False}
+    tokens = XiaomiTokens.load()
+    if not tokens or not tokens.service_token:
+        out["error"] = "xiaomi_not_connected"
+        return out
+    out["connected"] = True
+    client = MiFitnessClient(tokens, region=_REGION)
+    await client.connect()
+    raw = await client.get_day_summary(target_date) or {}
+    items = raw.get("steps") or []
+    rows = []
+    for item in items:
+        v = _parse_value(item)
+        rows.append(
+            {
+                "time": item.get("time"),
+                "update_time": item.get("update_time"),
+                "zone_offset": item.get("zone_offset"),
+                "local_date": _step_record_date(item),
+                "steps": int(v.get("steps", 0) or 0),
+                "distance": int(v.get("distance", 0) or 0),
+                "calories": int(v.get("calories", 0) or 0),
+            }
+        )
+    rows.sort(key=lambda r: int(r.get("time") or 0))
+    out["step_items"] = len(items)
+    out["rows"] = rows
+    out["aggregated"] = _aggregate_steps_for_day(items, target_date)
+    if rows:
+        max_upd = max(int(r.get("update_time") or 0) for r in rows)
+        max_sample = max(int(r.get("time") or 0) for r in rows)
+        out["last_update_at"] = _ts_to_iso(max_upd, rows[-1].get("zone_offset"))
+        out["last_sample_at"] = _ts_to_iso(max_sample, rows[-1].get("zone_offset"))
+    return out
+
+
+def _collect_locks() -> tuple[asyncio.Lock, asyncio.Lock]:
+    global _collect_lock, _collect_guard
+    if _collect_lock is None:
+        _collect_lock = asyncio.Lock()
+    if _collect_guard is None:
+        _collect_guard = asyncio.Lock()
+    return _collect_lock, _collect_guard
+
+
+def _reject_inflight(fut: asyncio.Future[dict[str, Any]], exc: BaseException) -> None:
+    if not fut.done():
+        fut.set_exception(exc)
+    # Mark the error retrieved so a collect with no waiter does not log
+    # "Future exception was never retrieved". Waiters still receive it.
+    try:
+        fut.exception()
+    except asyncio.CancelledError:
+        pass
+
+
 async def collect_for_date(target_date: date | None = None) -> dict[str, Any]:
+    """Collect one day without overlapping another collect's Xiaomi calls.
+
+    The scheduler, manual collect-now and the previous-day pass all come
+    through here. The same day reuses the run already in flight and returns
+    that snapshot; a different day waits until the current run finishes.
+    """
+    day = target_date or user_local_date()
+    key = day.isoformat()
+    lock, guard = _collect_locks()
+    async with guard:
+        inflight = _collect_inflight.get(key)
+        if inflight is None:
+            inflight = asyncio.get_running_loop().create_future()
+            _collect_inflight[key] = inflight
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        logger.info("Collect %s reuses the in-flight collection", key)
+        return await asyncio.shield(inflight)
+
+    try:
+        if lock.locked():
+            logger.info("Collect %s waiting for the current collection to finish", key)
+        async with lock:
+            result = await _collect_for_date_unlocked(day)
+        if not inflight.done():
+            try:
+                inflight.set_result(copy.deepcopy(result))
+            except Exception:
+                inflight.set_result(result)
+        return result
+    except asyncio.CancelledError:
+        _reject_inflight(inflight, RuntimeError(f"collection for {key} was cancelled"))
+        raise
+    except Exception as exc:
+        _reject_inflight(inflight, exc)
+        raise
+    finally:
+        if not inflight.done():
+            _reject_inflight(inflight, RuntimeError(f"collection for {key} ended without a result"))
+        # Pop without awaiting so a cancellation cannot leave this day registered.
+        if _collect_inflight.get(key) is inflight:
+            del _collect_inflight[key]
+
+
+async def _collect_for_date_unlocked(target_date: date | None = None) -> dict[str, Any]:
     """Collect from each source independently. Xiaomi is optional."""
     global _last_result, _last_error, _last_sources
 
@@ -912,8 +1219,8 @@ async def collect_for_date(target_date: date | None = None) -> dict[str, Any]:
                 "sleep_picked": _pick_sleep_for_day(sleep_raw, day) is not None,
             }
         except Exception as exc:
-            logger.error("Mi Fitness API error: %s", exc)
-            sources["mi_fitness"] = {"ok": False, "error": str(exc)}
+            logger.error("Mi Fitness API error (%s): %s", day.isoformat(), format_mi_failure(exc))
+            sources["mi_fitness"] = {"ok": False, "error": format_mi_failure(exc)}
             raw = {}
         try:
             home_client = XiaomiHomeClient(tokens, region=_REGION)
@@ -980,6 +1287,20 @@ async def collect_for_date(target_date: date | None = None) -> dict[str, Any]:
     except Exception as exc:
         logger.warning("FatSecret fetch failed: %s", exc)
         sources["fatsecret"] = {"ok": False, "error": str(exc)}
+
+    try:
+        from picooc_client import fetch_scale_rows_for_date, is_connected as picooc_connected
+
+        if not picooc_connected():
+            sources["picooc"] = {"ok": False, "error": "not_connected"}
+        else:
+            picooc_rows = await fetch_scale_rows_for_date(day)
+            raw["weight_picooc"] = picooc_rows
+            sources["picooc"] = {"ok": True, "count": len(picooc_rows)}
+            logger.info("Picooc scale (%s): %d records", day.isoformat(), len(picooc_rows))
+    except Exception as exc:
+        logger.warning("Picooc scale fetch failed: %s", exc)
+        sources["picooc"] = {"ok": False, "error": str(exc)}
 
     any_ok = any(bool(s.get("ok")) for s in sources.values())
     snapshot = _normalize_snapshot(raw, day)
