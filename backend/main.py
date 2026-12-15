@@ -47,6 +47,7 @@ from coach_health_report import format_day_report, format_week_report
 from cursor_client import CursorClient
 from data_collector import backfill_days, collect_for_date, collect_once, collector_status, start_collector, stop_collector, user_local_date
 from food_search_service import search_food
+from pet_router import router as pet_router
 from food_vision_service import FoodVisionNotConfiguredError, analyze_food_image
 from nutrition_prompt import (
     SYSTEM_PROMPT,
@@ -115,6 +116,9 @@ async def hub_asset_cache_headers(request: Request, call_next):
     ):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
+
+
+app.include_router(pet_router)
 
 
 class Macros(BaseModel):
