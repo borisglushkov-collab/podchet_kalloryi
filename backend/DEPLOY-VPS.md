@@ -84,6 +84,32 @@ systemctl restart podchet-kalloriy
    curl -s http://127.0.0.1/health
    ```
 
+## Токен «Робот-питомец» (PET_API_TOKEN)
+
+Новые адреса `/api/pet/*` читают переменную `PET_API_TOKEN` из `backend/.env` на VPS.
+Пока переменной нет или она пустая, эти адреса работают без заголовка — так деплой не ломает хаб.
+Перед тем как приложению ходить на прод, задайте длинный случайный токен. Деплой сохраняет уже существующий `.env`.
+
+```bash
+# на VPS, файл не коммитится
+nano /opt/podchet_kalloriy/backend/.env
+```
+
+Добавьте строку (значение сгенерируйте на сервере, не присылайте его в чат и не кладите в git):
+
+```bash
+PET_API_TOKEN=$(openssl rand -hex 32)
+# впишите в .env: PET_API_TOKEN=<вывод команды>
+systemctl restart podchet-kalloriy
+```
+
+Приложение шлёт тот же секрет в заголовке `X-Pet-Token`. Проверка без печати секрета:
+
+```bash
+curl -sS -o /dev/null -w "%{http_code}\n" http://127.0.0.1/api/pet/health
+# 401, если PET_API_TOKEN задан и заголовка нет; 200, если переменная пустая
+```
+
 ## Управление на сервере
 
 ```bash
