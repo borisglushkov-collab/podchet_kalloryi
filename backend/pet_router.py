@@ -185,14 +185,19 @@ def _kept_in_journal(fields: dict[str, Any], message: str, **extra: Any) -> dict
 
 
 def _public_write(created: dict[str, Any]) -> dict[str, Any]:
-    return {
+    public = {
         "logged": created.get("logged"),
+        "planned_logged": created.get("planned_logged"),
+        "logged_source": created.get("logged_source"),
         "requested": created.get("requested"),
         "deviation_percent": created.get("deviation_percent"),
         "note": created.get("note"),
         "fatsecret_food_ids": created.get("fatsecret_food_ids"),
         "fatsecret_food_entry_ids": created.get("fatsecret_food_entry_ids"),
     }
+    if created.get("read_back_error"):
+        public["read_back_error"] = created["read_back_error"]
+    return public
 
 
 @router.get("/health")
