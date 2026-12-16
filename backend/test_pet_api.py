@@ -40,8 +40,9 @@ class _Diary:
         raise AssertionError("diary writes go through food_entry.create, not a second client path")
 
     def entry_delete_v1(self, food_entry_id=None, **kwargs):
+        # fatsecret 6 maps {"success": {"value": "1"}} to False. The real delete still happens.
         self.deleted.append(food_entry_id)
-        return True
+        return False
 
 
 def _described(food_id: str, name: str, calories: str, fat: str, carbs: str, protein: str) -> dict:
@@ -129,6 +130,10 @@ class FakeFatSecret:
         self.diary = _Diary()
         self._next_entry = 333
         self.read_back_rows: list[dict] | None = None
+        self.present_ids: set[str] | None = None
+        self.sticky_ids: set[str] = set()
+        self.missing_ids: set[str] = set()
+        self.fail_delete_ids: set[str] = set()
 
     def _call(self, params, method="GET", **kwargs):
         recorded = {"method": method, "params": dict(params)}
@@ -183,8 +188,25 @@ class FakeFatSecret:
         if api == "food_entry.create":
             entry_id = self._next_entry
             self._next_entry += 1
+            if self.present_ids is not None:
+                self.present_ids.add(str(entry_id))
             return {"food_entry_id": {"value": str(entry_id)}}
+        if api == "food_entry.delete":
+            entry_id = str(params.get("food_entry_id"))
+            if entry_id in self.fail_delete_ids:
+                raise PremierRequiredError(21, "premier scope required")
+            if entry_id in self.missing_ids:
+                raise ParameterError(106, "Invalid ID: food_entry_id")
+            if self.present_ids is not None and entry_id not in self.sticky_ids:
+                self.present_ids.discard(entry_id)
+            return {"success": {"value": "1"}}
         if api in {"food_entries.get", "food_entries.get.v2"}:
+            if self.present_ids is not None:
+                rows = [
+                    {"food_entry_id": entry_id, "calories": "1", "protein": "0", "fat": "0", "carbohydrate": "0"}
+                    for entry_id in sorted(self.present_ids)
+                ]
+                return {"food_entries": {"food_entry": rows}}
             return {"food_entries": {"food_entry": list(self.read_back_rows or [])}}
         raise AssertionError(f"unexpected method {api}")
 
@@ -227,7 +249,7 @@ def test_pet_health_version_and_open_when_token_unset():
     body = response.json()
     hub = client.get("/health").json()
     assert body["ok"] is True
-    assert body["version"] == "1.4.74"
+    assert body["version"] == "1.4.75"
     assert body["version"] == hub["version"]
     assert body["fatsecret_connected"] is False
     assert body["fatsecret_write_available"] is False
@@ -449,7 +471,9 @@ def test_partial_create_rolls_back_then_keeps_journal(monkeypatch):
     assert body["ok"] is True
     assert body["target_used"] == "hub"
     assert "Error 10" in body["error"]
-    assert fake.diary.deleted == [333]
+    deletes = [call["params"]["food_entry_id"] for call in fake.calls if call["params"].get("method") == "food_entry.delete"]
+    assert deletes == [333]
+    assert fake.diary.deleted == []
     saved = journal.get(body["journal_id"])
     assert "fatsecret_food_entry_id" not in saved
 
@@ -690,18 +714,25 @@ def test_day_does_not_double_count_split_fatsecret_lines():
 
 def test_delete_removes_every_fatsecret_component(monkeypatch):
     fake = FakeFatSecret()
+    fake.present_ids = set()
     monkeypatch.setattr(pet_router, "build_client", lambda: fake)
     monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
     created = _log({**FOOD, "target": "fatsecret"}).json()
     response = client.delete(f"/api/pet/food/log/{created['journal_id']}")
     assert response.status_code == 200
-    assert response.json()["fatsecret_food_entry_ids"] == ["333", "334", "335"]
-    assert fake.diary.deleted == [333, 334, 335]
+    body = response.json()
+    assert body["ok"] is True
+    assert body["deleted_ids"] == ["333", "334", "335"]
+    assert body["already_missing_ids"] == []
+    assert body["still_present_ids"] == []
+    assert body["fatsecret_food_entry_ids"] == ["333", "334", "335"]
+    assert fake.diary.deleted == []
     assert journal.get(created["journal_id"]) is None
 
 
 def test_delete_journal_and_fatsecret_entry(monkeypatch):
     fake = FakeFatSecret()
+    fake.present_ids = {"333"}
     seen: dict = {}
 
     async def _collect(target):
@@ -727,20 +758,108 @@ def test_delete_journal_and_fatsecret_entry(monkeypatch):
     response = client.delete(f"/api/pet/food/log/{saved['id']}")
     assert response.status_code == 200
     assert response.json()["ok"] is True
-    assert fake.diary.deleted == [333]
+    assert response.json()["deleted_ids"] == ["333"]
+    assert fake.diary.deleted == []
     assert seen["day"] == date(2026, 12, 15)
     assert journal.get(saved["id"]) is None
     missing = client.delete(f"/api/pet/food/log/{saved['id']}")
     assert missing.status_code == 404
 
 
-def test_delete_keeps_journal_when_fatsecret_delete_fails(monkeypatch):
-    class _BrokenDiary(_Diary):
-        def entry_delete_v1(self, food_entry_id=None, **kwargs):
-            raise PremierRequiredError(21, "premier scope required")
-
+def test_delete_success_value_object_removes_every_id(monkeypatch):
+    """entry_delete_v1 would return False for {"success": {"value": "1"}}; the raw call must not stop."""
     fake = FakeFatSecret()
-    fake.diary = _BrokenDiary()
+    fake.present_ids = {"333", "334", "335"}
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    saved = journal.add(
+        {
+            "name": "Стейк",
+            "grams": 200,
+            "kcal": 437,
+            "protein": 40,
+            "fat": 28,
+            "carbs": 0,
+            "meal": "dinner",
+            "date": DAY,
+            "fatsecret_food_entry_id": "333",
+            "fatsecret_food_entry_ids": ["333", "334", "335"],
+        }
+    )
+    response = client.delete(f"/api/pet/food/log/{saved['id']}")
+    body = response.json()
+    assert response.status_code == 200
+    assert body["ok"] is True
+    assert body["deleted_ids"] == ["333", "334", "335"]
+    assert body["already_missing_ids"] == []
+    assert body["still_present_ids"] == []
+    wire = [call["params"]["food_entry_id"] for call in fake.calls if call["params"].get("method") == "food_entry.delete"]
+    assert wire == [333, 334, 335]
+    assert fake.diary.deleted == []
+    assert journal.get(saved["id"]) is None
+
+
+def test_delete_continues_past_already_missing_id(monkeypatch):
+    fake = FakeFatSecret()
+    fake.present_ids = {"334", "335"}
+    fake.missing_ids = {"333"}
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    saved = journal.add(
+        {
+            "name": "Стейк",
+            "grams": 200,
+            "kcal": 437,
+            "protein": 40,
+            "fat": 28,
+            "carbs": 0,
+            "meal": "dinner",
+            "date": DAY,
+            "fatsecret_food_entry_ids": ["333", "334", "335"],
+        }
+    )
+    response = client.delete(f"/api/pet/food/log/{saved['id']}")
+    body = response.json()
+    assert body["ok"] is True
+    assert body["already_missing_ids"] == ["333"]
+    assert body["deleted_ids"] == ["334", "335"]
+    assert body["still_present_ids"] == []
+    assert journal.get(saved["id"]) is None
+
+
+def test_delete_keeps_ids_still_on_the_day(monkeypatch):
+    fake = FakeFatSecret()
+    fake.present_ids = {"333", "334", "335"}
+    fake.sticky_ids = {"335"}
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    saved = journal.add(
+        {
+            "name": "Стейк",
+            "grams": 200,
+            "kcal": 437,
+            "protein": 40,
+            "fat": 28,
+            "carbs": 0,
+            "meal": "dinner",
+            "date": DAY,
+            "fatsecret_food_entry_ids": ["333", "334", "335"],
+        }
+    )
+    response = client.delete(f"/api/pet/food/log/{saved['id']}")
+    body = response.json()
+    assert response.status_code == 200
+    assert body["ok"] is False
+    assert body["deleted_ids"] == ["333", "334"]
+    assert body["still_present_ids"] == ["335"]
+    kept = journal.get(saved["id"])
+    assert kept["fatsecret_food_entry_ids"] == ["335"]
+
+
+def test_delete_keeps_journal_when_fatsecret_delete_fails(monkeypatch):
+    fake = FakeFatSecret()
+    fake.present_ids = {"333"}
+    fake.fail_delete_ids = {"333"}
     monkeypatch.setattr(pet_router, "build_client", lambda: fake)
     monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
     saved = journal.add(
@@ -757,8 +876,12 @@ def test_delete_keeps_journal_when_fatsecret_delete_fails(monkeypatch):
         }
     )
     response = client.delete(f"/api/pet/food/log/{saved['id']}")
-    assert response.status_code == 502
-    assert journal.get(saved["id"]) is not None
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert body["deleted_ids"] == []
+    assert body["still_present_ids"] == ["333"]
+    assert journal.get(saved["id"])["fatsecret_food_entry_id"] == "333"
 
 
 def test_log_validation():

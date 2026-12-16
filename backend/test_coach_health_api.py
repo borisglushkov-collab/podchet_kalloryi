@@ -17,7 +17,7 @@ def test_health_endpoint_version():
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["version"] == "1.4.74"
+    assert body["version"] == "1.4.75"
 
 
 def test_hub_app_is_served():
