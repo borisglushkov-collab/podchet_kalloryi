@@ -915,7 +915,7 @@ def _food_from_diary_row(row: dict[str, Any], *, source: str) -> dict[str, Any] 
         metric = 100.0
     elif grams > 0:
         measurement = "serving"
-        grams_per_unit = grams / units
+        grams_per_unit = grams
         metric = grams
     per = 1.0 / units
     return {
@@ -931,6 +931,7 @@ def _food_from_diary_row(row: dict[str, Any], *, source: str) -> dict[str, Any] 
         "measurement": measurement,
         "metric_grams": metric,
         "basis": 1.0,
+        "description": desc,
         "source": source,
     }
 
@@ -1015,59 +1016,117 @@ def match_user_food(foods: list[dict[str, Any]], name: str) -> dict[str, Any] | 
     return phrase[0]
 
 
+def _grams_known(food: dict[str, Any]) -> bool:
+    if str(food.get("measurement") or "") in _METRIC_UNITS:
+        return True
+    return _num(food.get("grams_per_unit")) > 0
+
+
+def _apply_serving_size(food: dict[str, Any], serving: dict[str, Any]) -> dict[str, Any] | None:
+    """Serving size in grams, or None when food.get still does not say.
+
+    measurement_description g/ml means number_of_units is already grams.
+    Otherwise a metric amount (or a description like "100 г") is one serving.
+    """
+    measurement = str(serving.get("measurement_description") or "").strip().lower()
+    metric = _num(serving.get("metric_serving_amount"))
+    metric_unit = str(serving.get("metric_serving_unit") or "").strip().lower()
+    description = str(serving.get("serving_description") or food.get("description") or "")
+    parsed = _grams_in_text(description)
+    updated = dict(food)
+    updated["description"] = description or str(food.get("description") or "")
+
+    def _copy_nutrients(per: float) -> None:
+        updated["kcal"] = _num(serving.get("calories")) * per
+        updated["protein"] = _num(serving.get("protein")) * per
+        updated["fat"] = _num(serving.get("fat")) * per
+        updated["carbohydrate"] = _num(serving.get("carbohydrate")) * per
+
+    if measurement in _METRIC_UNITS and metric > 0:
+        updated["measurement"] = measurement
+        updated["metric_grams"] = metric
+        updated["grams_per_unit"] = 1.0
+        updated["basis"] = 1.0
+        _copy_nutrients(1.0 / metric)
+        return updated
+    if metric_unit in _METRIC_UNITS and metric > 0:
+        updated["measurement"] = measurement or "serving"
+        updated["metric_grams"] = metric
+        updated["grams_per_unit"] = metric
+        updated["basis"] = 1.0
+        _copy_nutrients(1.0)
+        return updated
+    if parsed > 0:
+        updated["measurement"] = measurement or "serving"
+        updated["metric_grams"] = parsed
+        updated["grams_per_unit"] = parsed
+        updated["basis"] = 1.0
+        _copy_nutrients(1.0)
+        return updated
+    return None
+
+
+def _remember_enriched(food: dict[str, Any]) -> None:
+    with _USER_LOCK:
+        for index, item in enumerate(_USER_FOODS):
+            if item.get("food_id") == food.get("food_id") and item.get("serving_id") == food.get("serving_id"):
+                _USER_FOODS[index] = food
+                return
+
+
 def _enrich_measurement(client: Any, food: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str, Any]:
-    if food.get("measurement") or food.get("grams_per_unit"):
+    if _grams_known(food):
         return food
     params = _get_params(_as_api_id(food["food_id"]))
     try:
         payload = _api(client, params, http="GET")
     except Exception as exc:
         logger.warning("pet: food.get for %s skipped: %s", food.get("food_id"), exc)
+        described = _grams_in_text(str(food.get("description") or ""))
+        if described == 100:
+            guessed = dict(food)
+            guessed["grams_per_unit"] = 100.0
+            guessed["metric_grams"] = 100.0
+            guessed["measurement"] = "serving"
+            guessed["basis"] = 1.0
+            return guessed
         return food
     calls.append(_call_record(params, http="GET", executed=True))
     body = _as_dict(payload.get("food") if isinstance(payload, dict) else payload)
     if not body:
         body = _as_dict(payload)
-    for serving in _serving_list(body):
-        if str(serving.get("serving_id") or "") != str(food.get("serving_id") or ""):
-            continue
-        basis = _serving_basis(serving) or 1.0
-        metric = _num(serving.get("metric_serving_amount"))
-        measurement = str(serving.get("measurement_description") or "").strip().lower()
-        updated = dict(food)
-        updated["measurement"] = measurement
-        updated["metric_grams"] = metric
-        if measurement in _METRIC_UNITS and metric > 0:
-            updated["grams_per_unit"] = 1.0
-            updated["basis"] = 1.0
-            per_gram = 1.0 / metric
-            updated["kcal"] = _num(serving.get("calories")) * per_gram
-            updated["protein"] = _num(serving.get("protein")) * per_gram
-            updated["fat"] = _num(serving.get("fat")) * per_gram
-            updated["carbohydrate"] = _num(serving.get("carbohydrate")) * per_gram
-        else:
-            updated["basis"] = 1.0
-            updated["grams_per_unit"] = metric / basis if metric > 0 else 0.0
-            per_unit = 1.0 / basis
-            updated["kcal"] = _num(serving.get("calories")) * per_unit
-            updated["protein"] = _num(serving.get("protein")) * per_unit
-            updated["fat"] = _num(serving.get("fat")) * per_unit
-            updated["carbohydrate"] = _num(serving.get("carbohydrate")) * per_unit
-        return updated
-    return food
+    wanted = str(food.get("serving_id") or "")
+    servings = [item for item in _serving_list(body) if str(item.get("serving_id") or "") not in {"", "0"}]
+    chosen = next((item for item in servings if str(item.get("serving_id") or "") == wanted), None)
+    if chosen is None and len(servings) == 1:
+        chosen = servings[0]
+    if chosen is None:
+        return food
+    applied = _apply_serving_size(food, chosen)
+    if applied is None:
+        return food
+    _remember_enriched(applied)
+    return applied
 
 
-def units_for_grams(food: dict[str, Any], grams: float, number_of_units: float | None = None) -> float:
+def units_for_grams(food: dict[str, Any], grams: float, number_of_units: float | None = None) -> float | None:
+    """How many servings make `grams`, or None if that would be a guess.
+
+    g/ml measurements count grams directly. A sized serving uses
+    grams / metric_serving_amount (400 g of 100 g is 4). One serving is
+    not assumed when the size is unknown.
+    """
     if number_of_units is not None and number_of_units > 0:
-        return round(float(number_of_units), 4)
+        return round(float(number_of_units), 2)
     measurement = str(food.get("measurement") or "")
     if measurement in _METRIC_UNITS:
-        return round(float(grams), 4)
+        return round(float(grams), 2)
     per = _num(food.get("grams_per_unit")) or _num(food.get("metric_grams"))
-    basis = _num(food.get("basis")) or 1.0
     if per > 0:
-        return round(float(grams) / per * (basis if measurement not in _METRIC_UNITS else 1.0), 4)
-    return 1.0
+        return round(float(grams) / per, 2)
+    if _grams_in_text(str(food.get("description") or "")) == 100:
+        return round(float(grams) / 100.0, 2)
+    return None
 
 
 def _portion_from_food(food: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
@@ -1119,12 +1178,16 @@ def _try_one_line(
     if explicit is not None:
         if fields.get("number_of_units") in (None, "", 0):
             explicit = _enrich_measurement(client, explicit, calls)
+            if units_for_grams(explicit, _num(fields.get("grams")), None) is None:
+                return None
         return {"portion": _portion_from_food(explicit, fields), "matched": explicit}
     foods = _ensure_user_foods(client, calls, today)
     found = match_user_food(foods, str(fields.get("name") or ""))
     if found is None:
         return None
     found = _enrich_measurement(client, found, calls)
+    if units_for_grams(found, _num(fields.get("grams")), fields.get("number_of_units")) is None:
+        return None
     return {"portion": _portion_from_food(found, fields), "matched": found}
 
 
@@ -1247,6 +1310,8 @@ def plan_log(client: Any, fields: dict[str, Any], *, execute_writes: bool) -> di
         "deviation_percent": deviation,
         "note": _note(deviation),
         "line_count": len(portions),
+        "expected_kcal": round(_num(planned.get("kcal")), 2),
+        "number_of_units": portions[0]["units"] if len(portions) == 1 else [item["units"] for item in portions],
     }
     if hint:
         result["hint"] = hint

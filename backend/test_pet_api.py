@@ -138,6 +138,7 @@ class FakeFatSecret:
         self.history_served = 0
         self.error12_left = 0
         self.premier_lists = False
+        self.extra_foods: dict[str, dict] = {}
 
     def _call(self, params, method="GET", **kwargs):
         recorded = {"method": method, "params": dict(params)}
@@ -161,7 +162,7 @@ class FakeFatSecret:
             return {"foods": {"food": foods, "total_results": str(len(foods))}}
         if api == "food.get.v2":
             food_id = str(params.get("food_id"))
-            serving = _SERVINGS[food_id]
+            serving = self.extra_foods.get(food_id) or _SERVINGS[food_id]
             nutrients = {key: serving[key] for key in ("calories", "protein", "fat", "carbohydrate")}
             return {
                 "food": {
@@ -283,7 +284,7 @@ def test_pet_health_version_and_open_when_token_unset():
     body = response.json()
     hub = client.get("/health").json()
     assert body["ok"] is True
-    assert body["version"] == "1.4.76"
+    assert body["version"] == "1.4.77"
     assert body["version"] == hub["version"]
     assert body["fatsecret_connected"] is False
     assert body["fatsecret_write_available"] is False
@@ -1046,6 +1047,125 @@ def test_error_12_is_retried(monkeypatch):
     assert response.status_code == 200
     recent = [call for call in fake.calls if call["params"].get("method") == "foods.get_recently_eaten"]
     assert len(recent) == 2
+
+
+def _ukha_row() -> dict:
+    return {
+        "food_id": "32564525",
+        "serving_id": "29443488",
+        "food_entry_name": "Милти Уха с Лососем",
+        "number_of_units": "4",
+        "calories": "120",
+        "protein": "12",
+        "fat": "4",
+        "carbohydrate": "16",
+    }
+
+
+def test_unknown_serving_grams_uses_food_get_metric(monkeypatch):
+    pet_fatsecret_write.clear_user_food_cache()
+    pet_fatsecret_write.set_history_days(1)
+    fake = FakeFatSecret()
+    fake.premier_lists = True
+    day_int = (date(2026, 12, 15) - date(1970, 1, 1)).days
+    fake.diary_by_date = {day_int: [_ukha_row()]}
+    fake.extra_foods["32564525"] = {
+        "food_name": "Милти Уха с Лососем",
+        "serving_id": "29443488",
+        "serving_description": "100 g",
+        "measurement_description": "serving",
+        "number_of_units": "1",
+        "metric_serving_amount": "100",
+        "metric_serving_unit": "g",
+        "calories": "30",
+        "protein": "3",
+        "fat": "1",
+        "carbohydrate": "4",
+    }
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    body = _log(
+        {
+            **FOOD,
+            "name": "Милти Уха с Лососем",
+            "grams": 400,
+            "kcal": 244,
+            "protein": 12,
+            "fat": 4,
+            "carbs": 16,
+            "target": "fatsecret",
+            "dry_run": True,
+        }
+    ).json()
+    assert body["number_of_units"] == 4
+    assert body["expected_kcal"] == 120
+    assert body["planned"]["line_count"] == 1
+    creates = [call for call in body["planned"]["calls"] if call["method"] == "food_entry.create"]
+    assert len(creates) == 1
+    assert creates[0]["params"]["food_id"] == 32564525
+    assert creates[0]["params"]["serving_id"] == 29443488
+    assert creates[0]["params"]["number_of_units"] == 4
+    assert "food.get.v2" in _wire_methods(fake)
+    mine = client.get("/api/pet/food/mine", params={"q": "уха"}).json()
+    assert mine["items"][0]["grams"] == 100
+    assert mine["items"][0]["kcal"] == 30
+
+
+def test_serving_description_100_g_sets_units(monkeypatch):
+    pet_fatsecret_write.clear_user_food_cache()
+    pet_fatsecret_write.set_history_days(1)
+    fake = FakeFatSecret()
+    fake.premier_lists = True
+    day_int = (date(2026, 12, 15) - date(1970, 1, 1)).days
+    fake.diary_by_date = {day_int: [_ukha_row()]}
+    fake.extra_foods["32564525"] = {
+        "food_name": "Милти Уха с Лососем",
+        "serving_id": "29443488",
+        "serving_description": "100 г",
+        "measurement_description": "serving",
+        "number_of_units": "1",
+        "metric_serving_amount": "0",
+        "metric_serving_unit": "",
+        "calories": "30",
+        "protein": "3",
+        "fat": "1",
+        "carbohydrate": "4",
+    }
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    body = _log({**FOOD, "name": "Милти Уха с Лососем", "grams": 400, "target": "fatsecret", "dry_run": True}).json()
+    assert body["number_of_units"] == 4
+    assert body["expected_kcal"] == 120
+
+
+def test_unknown_serving_size_uses_three_lines(monkeypatch):
+    pet_fatsecret_write.clear_user_food_cache()
+    pet_fatsecret_write.set_history_days(1)
+    fake = FakeFatSecret()
+    fake.premier_lists = True
+    day_int = (date(2026, 12, 15) - date(1970, 1, 1)).days
+    fake.diary_by_date = {day_int: [_ukha_row()]}
+    fake.extra_foods["32564525"] = {
+        "food_name": "Милти Уха с Лососем",
+        "serving_id": "29443488",
+        "serving_description": "1 serving",
+        "measurement_description": "serving",
+        "number_of_units": "1",
+        "metric_serving_amount": "0",
+        "metric_serving_unit": "",
+        "calories": "30",
+        "protein": "3",
+        "fat": "1",
+        "carbohydrate": "4",
+    }
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    body = _log({**FOOD, "name": "Милти Уха с Лососем", "grams": 400, "target": "fatsecret", "dry_run": True}).json()
+    assert body["planned"]["line_count"] == 3
+    assert body["planned"]["hint"]
+    creates = [call for call in body["planned"]["calls"] if call["method"] == "food_entry.create"]
+    assert len(creates) == 3
+    assert all(call["params"]["food_id"] != 32564525 for call in creates)
 
 
 def test_log_validation():
