@@ -83,6 +83,21 @@ def _public_item(item: dict[str, Any], *, source: str) -> dict[str, Any]:
     }
 
 
+def _entry_ids(entry: dict[str, Any]) -> set[str]:
+    found: list[str] = []
+    raw = entry.get("fatsecret_food_entry_ids")
+    if isinstance(raw, list):
+        found.extend(str(item).strip() for item in raw if str(item).strip())
+    single = str(entry.get("fatsecret_food_entry_id") or "").strip()
+    if single:
+        found.append(single)
+    return set(found)
+
+
+def _snap_entry_id(item: dict[str, Any]) -> str:
+    return str(item.get("food_entry_id") or item.get("fatsecret_food_entry_id") or "").strip()
+
+
 def _same_food(snapshot_item: dict[str, Any], journal_entry: dict[str, Any], meal: str) -> bool:
     if meal_key(journal_entry.get("meal")) != meal:
         return False
@@ -126,6 +141,34 @@ def build_pet_day(day: str, snapshot: dict[str, Any] | None, journal_entries: li
             continue
         if not str(entry.get("name") or "").strip():
             continue
+        ids = _entry_ids(entry)
+        meal_of_entry = meal_key(entry.get("meal"))
+        id_hits = [
+            index
+            for index, (meal, snap_item) in enumerate(pool)
+            if not used[index] and meal == meal_of_entry and _snap_entry_id(snap_item) in ids
+        ]
+        if id_hits:
+            for index in id_hits:
+                used[index] = True
+            continue
+        same_name = [
+            index
+            for index, (meal, snap_item) in enumerate(pool)
+            if not used[index]
+            and meal == meal_of_entry
+            and _name(snap_item.get("name")) == _name(entry.get("name"))
+        ]
+        # Basic-tier log is up to three diary lines with the dish name. Their
+        # calories sum to the journal row; one line's calories do not.
+        if ids and same_name:
+            total_kcal = sum(_item_kcal(pool[index][1]) for index in same_name)
+            journal_kcal = _num(entry.get("kcal"))
+            tolerance = max(5.0, abs(journal_kcal) * 0.08)
+            if abs(total_kcal - journal_kcal) <= tolerance:
+                for index in same_name:
+                    used[index] = True
+                continue
         matched = False
         for index, (meal, snap_item) in enumerate(pool):
             if used[index]:
