@@ -25,7 +25,7 @@ from pet_day import build_pet_day
 from pet_fatsecret_write import (
     PetFatSecretError,
     build_client,
-    delete_food_entry,
+    delete_journal_entries,
     entry_ids_of,
     explain_fatsecret_error,
     log_custom_food,
@@ -321,6 +321,8 @@ async def pet_food_log_delete(journal_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="journal entry not found")
     entry_ids = entry_ids_of(existing)
     deleted: list[str] = []
+    already_missing: list[str] = []
+    still_present: list[str] = []
     if entry_ids:
         try:
             client = build_client()
@@ -328,20 +330,40 @@ async def pet_food_log_delete(journal_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=502, detail=exc.message) from exc
         if client is None:
             raise HTTPException(status_code=502, detail="FatSecret не подключён")
-        for entry_id in entry_ids:
-            try:
-                delete_food_entry(client, entry_id)
-            except PetFatSecretError as exc:
-                journal.set_fatsecret_entry_ids(journal_id, [item for item in entry_ids if item not in deleted])
-                raise HTTPException(status_code=502, detail=exc.message) from exc
-            deleted.append(entry_id)
+        report = delete_journal_entries(client, entry_ids, Date.fromisoformat(str(existing["date"])))
+        deleted = report["deleted_ids"]
+        already_missing = report["already_missing_ids"]
+        still_present = report["still_present_ids"]
+        if still_present:
+            journal.set_fatsecret_entry_ids(journal_id, still_present)
+            result = {
+                "ok": False,
+                "journal_id": journal_id,
+                "deleted_ids": deleted,
+                "already_missing_ids": already_missing,
+                "still_present_ids": still_present,
+                "error": "Часть строк дневника осталась в FatSecret",
+            }
+            if deleted:
+                result["fatsecret_food_entry_id"] = deleted[0]
+                result["fatsecret_food_entry_ids"] = deleted
+            collect_error = await collect_after_fatsecret_write(Date.fromisoformat(str(existing["date"])))
+            if collect_error:
+                result["collect_error"] = collect_error
+            return result
         collect_error = await collect_after_fatsecret_write(Date.fromisoformat(str(existing["date"])))
     else:
         collect_error = None
     removed = journal.delete(journal_id)
     if removed is None:
         raise HTTPException(status_code=404, detail="journal entry not found")
-    result: dict[str, Any] = {"ok": True, "journal_id": journal_id}
+    result = {
+        "ok": True,
+        "journal_id": journal_id,
+        "deleted_ids": deleted,
+        "already_missing_ids": already_missing,
+        "still_present_ids": still_present,
+    }
     if deleted:
         result["fatsecret_food_entry_id"] = deleted[0]
         result["fatsecret_food_entry_ids"] = deleted

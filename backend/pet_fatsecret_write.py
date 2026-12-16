@@ -891,21 +891,115 @@ def log_custom_food(client: Any, fields: dict[str, Any]) -> dict[str, Any]:
     return plan_log(client, fields, execute_writes=True)
 
 
-def delete_food_entry(client: Any, food_entry_id: str) -> None:
-    diary = getattr(client, "diary", None)
-    if diary is None or not hasattr(diary, "entry_delete_v1"):
-        raise PetFatSecretError("Клиент FatSecret не умеет food_entry.delete", fallback=True)
+def _success_flag(payload: Any) -> bool | None:
+    """True/False from a food_entry.delete body. None when the body is not a success flag.
+
+    ``diary.entry_delete_v1`` collapses the real reply ``{"success": {"value": "1"}}``
+    to False, because it only accepts ``success == 1``. The entry is already gone.
+    """
+    if payload is True:
+        return True
+    if payload is False or payload is None:
+        return None
+    data = _as_dict(payload)
+    if not data or "success" not in data:
+        return None
+    success = data["success"]
+    if isinstance(success, dict):
+        success = success.get("value", success.get("success"))
+    if success in (1, "1", True, "true", "True"):
+        return True
+    if success in (0, "0", False, "false", "False"):
+        return False
+    return None
+
+
+def _missing_entry(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None)
     try:
-        result = diary.entry_delete_v1(food_entry_id=_as_api_id(food_entry_id))
-    except TypeError:
+        code_i = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code_i = None
+    text = str(exc).lower()
+    return code_i == 106 or "invalid id" in text or "could not be found" in text
+
+
+def _day_entry_ids(client: Any, day: date) -> set[str] | None:
+    last_error: Exception | None = None
+    for method in ("food_entries.get", "food_entries.get.v2"):
+        params = {"method": method, "date": date_int(day), "format": "json"}
         try:
-            result = diary.entry_delete_v1(food_entry_id)
+            payload = _api(client, params, http="GET")
         except Exception as exc:
-            raise _guard(exc) from exc
+            last_error = exc
+            continue
+        return {
+            str(row.get("food_entry_id")).strip()
+            for row in _food_entry_rows(payload)
+            if str(row.get("food_entry_id") or "").strip()
+        }
+    if last_error is not None:
+        logger.warning("pet: food_entries.get after delete failed: %s", last_error)
+    return None
+
+
+def _post_delete(client: Any, food_entry_id: str) -> str:
+    """Return api_ok, api_missing, or api_fail. Does not stop the caller."""
+    params = {
+        "method": "food_entry.delete",
+        "food_entry_id": _as_api_id(food_entry_id),
+        "format": "json",
+    }
+    try:
+        payload = _api(client, params, http="POST")
+    except PetFatSecretError as exc:
+        return "api_missing" if _missing_entry(exc) else "api_fail"
     except Exception as exc:
-        raise _guard(exc) from exc
-    if result is False:
+        return "api_missing" if _missing_entry(exc) else "api_fail"
+    flag = _success_flag(payload)
+    if flag is True:
+        return "api_ok"
+    if flag is False:
+        return "api_fail"
+    return "api_unknown"
+
+
+def delete_food_entry(client: Any, food_entry_id: str) -> None:
+    """Delete one diary line. A nested success value counts as deleted; a missing id does too."""
+    status = _post_delete(client, food_entry_id)
+    if status == "api_fail":
         raise PetFatSecretError("FatSecret не удалил запись дневника", fallback=True)
+
+
+def delete_journal_entries(client: Any, entry_ids: list[str], day: date) -> dict[str, list[str]]:
+    """Delete every id. Already-missing ids are not an error. The day re-read wins over the flag."""
+    ids = [str(item).strip() for item in entry_ids if str(item).strip()]
+    before = _day_entry_ids(client, day)
+    outcomes = {entry_id: _post_delete(client, entry_id) for entry_id in ids}
+    after = _day_entry_ids(client, day)
+    deleted: list[str] = []
+    already_missing: list[str] = []
+    still_present: list[str] = []
+    for entry_id in ids:
+        if after is not None:
+            if entry_id in after:
+                still_present.append(entry_id)
+            elif before is not None and entry_id not in before:
+                already_missing.append(entry_id)
+            else:
+                deleted.append(entry_id)
+            continue
+        if outcomes[entry_id] == "api_missing":
+            already_missing.append(entry_id)
+        elif outcomes[entry_id] == "api_ok":
+            deleted.append(entry_id)
+        else:
+            still_present.append(entry_id)
+    return {
+        "deleted_ids": deleted,
+        "already_missing_ids": already_missing,
+        "still_present_ids": still_present,
+    }
 
 
 def entry_ids_of(row: dict[str, Any]) -> list[str]:
