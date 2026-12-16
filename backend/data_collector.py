@@ -686,6 +686,11 @@ def _normalize_food_entry(entry: dict[str, Any]) -> dict[str, Any]:
         row["serving_description"] = qty["serving_description"]
     if entry.get("metric_serving_grams") not in (None, "", 0, 0.0):
         row["metric_serving_grams"] = float(entry["metric_serving_grams"])
+    entry_id = entry.get("food_entry_id")
+    if isinstance(entry_id, dict):
+        entry_id = entry_id.get("value")
+    if entry_id not in (None, ""):
+        row["food_entry_id"] = str(entry_id).strip()
     return row
 
 

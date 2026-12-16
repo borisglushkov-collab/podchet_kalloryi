@@ -349,6 +349,11 @@ def _normalize_entry(
         row["food_id"] = food_id
     if serving_id not in (None, ""):
         row["serving_id"] = serving_id
+    entry_id = e.get("food_entry_id")
+    if isinstance(entry_id, dict):
+        entry_id = entry_id.get("value")
+    if entry_id not in (None, ""):
+        row["food_entry_id"] = str(entry_id).strip()
     if desc:
         row["food_entry_description"] = desc
         row["serving_description"] = desc

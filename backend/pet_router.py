@@ -25,8 +25,11 @@ from pet_day import build_pet_day
 from pet_fatsecret_write import (
     PetFatSecretError,
     build_client,
+    delete_food_entry,
+    entry_ids_of,
+    explain_fatsecret_error,
     log_custom_food,
-    planned_food_call,
+    plan_log,
     tokens_present,
 )
 from pet_food_journal import journal
@@ -158,6 +161,40 @@ def _save_journal(fields: dict[str, Any], **extra: Any) -> dict[str, Any]:
     return journal.add(_journal_fields(fields, **extra))
 
 
+def _kept_in_journal(fields: dict[str, Any], message: str, **extra: Any) -> dict[str, Any]:
+    """FatSecret отказал — строка всё равно остаётся в журнале хаба."""
+    saved = _save_journal(fields, error=message, **extra)
+    if fields["target"] == "fatsecret":
+        response: dict[str, Any] = {
+            "ok": False,
+            "target_used": "fatsecret",
+            "journal_id": saved["id"],
+            "error": message,
+        }
+    else:
+        response = {
+            "ok": True,
+            "target_used": "hub",
+            "journal_id": saved["id"],
+            "error": message,
+        }
+    if saved.get("fatsecret_food_entry_ids"):
+        response["fatsecret_food_entry_id"] = saved.get("fatsecret_food_entry_id")
+        response["fatsecret_food_entry_ids"] = saved["fatsecret_food_entry_ids"]
+    return response
+
+
+def _public_write(created: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "logged": created.get("logged"),
+        "requested": created.get("requested"),
+        "deviation_percent": created.get("deviation_percent"),
+        "note": created.get("note"),
+        "fatsecret_food_ids": created.get("fatsecret_food_ids"),
+        "fatsecret_food_entry_ids": created.get("fatsecret_food_entry_ids"),
+    }
+
+
 @router.get("/health")
 async def pet_health() -> dict[str, Any]:
     connected = tokens_present()
@@ -184,11 +221,46 @@ async def pet_food_log(body: PetFoodLogIn) -> dict[str, Any]:
     connected = tokens_present()
     would = resolve_would_target(fields["target"], connected)
     if fields["dry_run"]:
+        if would != "fatsecret":
+            return {
+                "ok": True,
+                "target_used": "dry_run",
+                "would_target": would,
+                "planned": {"calls": [], "storage": "hub_journal"},
+            }
+        try:
+            client = build_client()
+        except PetFatSecretError as exc:
+            return {
+                "ok": False,
+                "target_used": "dry_run",
+                "would_target": would,
+                "error": exc.message,
+                "planned": exc.planned or {"calls": []},
+            }
+        if client is None:
+            return {
+                "ok": False,
+                "target_used": "dry_run",
+                "would_target": "hub",
+                "error": "FatSecret не подключён",
+                "planned": {"calls": [], "storage": "hub_journal"},
+            }
+        try:
+            planned = plan_log(client, fields, execute_writes=False)
+        except PetFatSecretError as exc:
+            return {
+                "ok": False,
+                "target_used": "dry_run",
+                "would_target": would,
+                "error": exc.message,
+                "planned": exc.planned or {"calls": []},
+            }
         return {
             "ok": True,
             "target_used": "dry_run",
             "would_target": would,
-            "planned": planned_food_call(fields),
+            "planned": planned,
         }
 
     if would == "hub":
@@ -202,39 +274,26 @@ async def pet_food_log(body: PetFoodLogIn) -> dict[str, Any]:
     try:
         client = build_client()
     except PetFatSecretError as exc:
-        if fields["target"] == "auto" and exc.fallback:
-            saved = _save_journal(fields, error=exc.message)
-            return {
-                "ok": True,
-                "target_used": "hub",
-                "journal_id": saved["id"],
-                "error": exc.message,
-            }
-        return {"ok": False, "target_used": "fatsecret", "error": exc.message}
+        return _kept_in_journal(fields, explain_fatsecret_error(exc))
     if client is None:
-        message = "FatSecret не подключён"
-        if fields["target"] == "auto":
-            saved = _save_journal(fields, error=message)
-            return {"ok": True, "target_used": "hub", "journal_id": saved["id"], "error": message}
-        return {"ok": False, "target_used": "fatsecret", "error": message}
+        return _kept_in_journal(fields, "FatSecret не подключён")
 
     try:
         created = log_custom_food(client, fields)
     except PetFatSecretError as exc:
-        if fields["target"] == "auto" and exc.fallback:
-            saved = _save_journal(fields, error=exc.message)
-            return {
-                "ok": True,
-                "target_used": "hub",
-                "journal_id": saved["id"],
-                "error": exc.message,
-            }
-        return {"ok": False, "target_used": "fatsecret", "error": exc.message}
+        orphans = [str(item) for item in (getattr(exc, "orphans", None) or []) if str(item).strip()]
+        extra: dict[str, Any] = {}
+        if orphans:
+            extra["fatsecret_food_entry_id"] = orphans[0]
+            extra["fatsecret_food_entry_ids"] = orphans
+        return _kept_in_journal(fields, exc.message, **extra)
 
     saved = _save_journal(
         fields,
         fatsecret_food_id=created["fatsecret_food_id"],
+        fatsecret_food_ids=created.get("fatsecret_food_ids"),
         fatsecret_food_entry_id=created["fatsecret_food_entry_id"],
+        fatsecret_food_entry_ids=created.get("fatsecret_food_entry_ids"),
     )
     response: dict[str, Any] = {
         "ok": True,
@@ -243,6 +302,7 @@ async def pet_food_log(body: PetFoodLogIn) -> dict[str, Any]:
         "fatsecret_food_entry_id": created["fatsecret_food_entry_id"],
         "journal_id": saved["id"],
     }
+    response.update(_public_write(created))
     collect_error = await collect_after_fatsecret_write(Date.fromisoformat(fields["date"]))
     if collect_error:
         response["collect_error"] = collect_error
@@ -251,23 +311,25 @@ async def pet_food_log(body: PetFoodLogIn) -> dict[str, Any]:
 
 @router.delete("/food/log/{journal_id}")
 async def pet_food_log_delete(journal_id: str) -> dict[str, Any]:
-    from pet_fatsecret_write import delete_food_entry
-
     existing = journal.get(journal_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="journal entry not found")
-    entry_id = existing.get("fatsecret_food_entry_id")
-    if entry_id:
+    entry_ids = entry_ids_of(existing)
+    deleted: list[str] = []
+    if entry_ids:
         try:
             client = build_client()
         except PetFatSecretError as exc:
             raise HTTPException(status_code=502, detail=exc.message) from exc
         if client is None:
             raise HTTPException(status_code=502, detail="FatSecret не подключён")
-        try:
-            delete_food_entry(client, str(entry_id))
-        except PetFatSecretError as exc:
-            raise HTTPException(status_code=502, detail=exc.message) from exc
+        for entry_id in entry_ids:
+            try:
+                delete_food_entry(client, entry_id)
+            except PetFatSecretError as exc:
+                journal.set_fatsecret_entry_ids(journal_id, [item for item in entry_ids if item not in deleted])
+                raise HTTPException(status_code=502, detail=exc.message) from exc
+            deleted.append(entry_id)
         collect_error = await collect_after_fatsecret_write(Date.fromisoformat(str(existing["date"])))
     else:
         collect_error = None
@@ -275,8 +337,9 @@ async def pet_food_log_delete(journal_id: str) -> dict[str, Any]:
     if removed is None:
         raise HTTPException(status_code=404, detail="journal entry not found")
     result: dict[str, Any] = {"ok": True, "journal_id": journal_id}
-    if entry_id:
-        result["fatsecret_food_entry_id"] = str(entry_id)
+    if deleted:
+        result["fatsecret_food_entry_id"] = deleted[0]
+        result["fatsecret_food_entry_ids"] = deleted
     if collect_error:
         result["collect_error"] = collect_error
     return result

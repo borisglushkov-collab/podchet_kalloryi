@@ -84,6 +84,10 @@ systemctl restart podchet-kalloriy
    curl -s http://127.0.0.1/health
    ```
 
+## Запись еды «Робот-питомец» в FatSecret
+
+`POST /api/pet/food/log` больше не вызывает `food.create.v2`: на ключе Basic этот метод отвечает Error 10 (Unknown method), он только Premier. Дневник пишется через `foods.search` (метод `foods.search`, без `region` и `language` — на Basic это база US/English), `food.get.v2` и `food_entry.create`. Имя блюда уходит в `food_entry_name`. КБЖУ набираются из готовых продуктов, калории могут отличаться на несколько процентов — поле `deviation_percent` в ответе. Если FatSecret отказывает, строка остаётся в журнале хаба. `dry_run: true` показывает точные параметры вызовов и не создаёт строку дневника.
+
 ## Токен «Робот-питомец» (PET_API_TOKEN)
 
 Новые адреса `/api/pet/*` читают переменную `PET_API_TOKEN` из `backend/.env` на VPS.

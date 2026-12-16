@@ -24,6 +24,17 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _id_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    found: list[str] = []
+    for item in value:
+        text = str(item).strip()
+        if text and text not in found:
+            found.append(text)
+    return found
+
+
 class PetFoodJournal:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or _DEFAULT_PATH
@@ -79,16 +90,42 @@ class PetFoodJournal:
             "meal": fields["meal"],
             "date": fields["date"],
         }
+        food_ids = _id_list(fields.get("fatsecret_food_ids"))
         if fields.get("fatsecret_food_id") not in (None, ""):
             entry["fatsecret_food_id"] = str(fields["fatsecret_food_id"])
+        elif food_ids:
+            entry["fatsecret_food_id"] = food_ids[0]
+        if food_ids:
+            entry["fatsecret_food_ids"] = food_ids
+        entry_ids = _id_list(fields.get("fatsecret_food_entry_ids"))
         if fields.get("fatsecret_food_entry_id") not in (None, ""):
             entry["fatsecret_food_entry_id"] = str(fields["fatsecret_food_entry_id"])
+        elif entry_ids:
+            entry["fatsecret_food_entry_id"] = entry_ids[0]
+        if entry_ids:
+            entry["fatsecret_food_entry_ids"] = entry_ids
         if fields.get("error"):
             entry["error"] = str(fields["error"])[:500]
         with self._lock:
             self._entries.append(entry)
             self._persist_unlocked()
             return dict(entry)
+
+    def set_fatsecret_entry_ids(self, entry_id: str, entry_ids: list[str]) -> dict[str, Any] | None:
+        cleaned = _id_list(entry_ids)
+        with self._lock:
+            for entry in self._entries:
+                if entry.get("id") != entry_id:
+                    continue
+                if cleaned:
+                    entry["fatsecret_food_entry_ids"] = cleaned
+                    entry["fatsecret_food_entry_id"] = cleaned[0]
+                else:
+                    entry.pop("fatsecret_food_entry_ids", None)
+                    entry.pop("fatsecret_food_entry_id", None)
+                self._persist_unlocked()
+                return dict(entry)
+        return None
 
     def get(self, entry_id: str) -> dict[str, Any] | None:
         with self._lock:
