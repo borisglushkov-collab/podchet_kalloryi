@@ -134,6 +134,10 @@ class FakeFatSecret:
         self.sticky_ids: set[str] = set()
         self.missing_ids: set[str] = set()
         self.fail_delete_ids: set[str] = set()
+        self.diary_by_date: dict[int, list] | None = None
+        self.history_served = 0
+        self.error12_left = 0
+        self.premier_lists = False
 
     def _call(self, params, method="GET", **kwargs):
         recorded = {"method": method, "params": dict(params)}
@@ -191,6 +195,13 @@ class FakeFatSecret:
             if self.present_ids is not None:
                 self.present_ids.add(str(entry_id))
             return {"food_entry_id": {"value": str(entry_id)}}
+        if api in {"foods.get_recently_eaten", "foods.get_most_eaten", "foods.get_favorites"}:
+            if self.error12_left and api == "foods.get_recently_eaten":
+                self.error12_left -= 1
+                raise GeneralError(12, "User is performing too many actions")
+            if self.premier_lists:
+                raise GeneralError(10, "Unknown method: please refer to the documentation")
+            return {"foods": {"food": []}}
         if api == "food_entry.delete":
             entry_id = str(params.get("food_entry_id"))
             if entry_id in self.fail_delete_ids:
@@ -201,6 +212,25 @@ class FakeFatSecret:
                 self.present_ids.discard(entry_id)
             return {"success": {"value": "1"}}
         if api in {"food_entries.get", "food_entries.get.v2"}:
+            if self.diary_by_date is not None and self.history_served < 1:
+                self.history_served += 1
+                day = params.get("date")
+                try:
+                    day_key = int(day)
+                except (TypeError, ValueError):
+                    day_key = -1
+                return {"food_entries": {"food_entry": list(self.diary_by_date.get(day_key, []))}}
+            if self.read_back_rows is not None:
+                return {"food_entries": {"food_entry": list(self.read_back_rows)}}
+            if self.diary_by_date is not None:
+                day = params.get("date")
+                try:
+                    day_key = int(day)
+                except (TypeError, ValueError):
+                    day_key = -1
+                return {"food_entries": {"food_entry": list(self.diary_by_date.get(day_key, []))}}
+            if self.read_back_rows is not None:
+                return {"food_entries": {"food_entry": list(self.read_back_rows)}}
             if self.present_ids is not None:
                 rows = [
                     {"food_entry_id": entry_id, "calories": "1", "protein": "0", "fat": "0", "carbohydrate": "0"}
@@ -226,6 +256,10 @@ def isolated(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pet_router, "collect_after_fatsecret_write", _no_collect)
     pet_fatsecret_write.clear_carrier_cache()
+    pet_fatsecret_write.set_min_gap(0)
+    pet_fatsecret_write.set_history_days(60)
+    pet_fatsecret_write.clear_user_food_cache()
+    pet_fatsecret_write.remember_user_foods([])
 
     class _Boom:
         def __init__(self, *args, **kwargs):
@@ -249,7 +283,7 @@ def test_pet_health_version_and_open_when_token_unset():
     body = response.json()
     hub = client.get("/health").json()
     assert body["ok"] is True
-    assert body["version"] == "1.4.75"
+    assert body["version"] == "1.4.76"
     assert body["version"] == hub["version"]
     assert body["fatsecret_connected"] is False
     assert body["fatsecret_write_available"] is False
@@ -882,6 +916,136 @@ def test_delete_keeps_journal_when_fatsecret_delete_fails(monkeypatch):
     assert body["deleted_ids"] == []
     assert body["still_present_ids"] == ["333"]
     assert journal.get(saved["id"])["fatsecret_food_entry_id"] == "333"
+
+
+def test_explicit_food_id_is_one_diary_line(monkeypatch):
+    fake = FakeFatSecret()
+    fake.read_back_rows = [
+        {"food_entry_id": "333", "calories": "180", "protein": "14", "fat": "8", "carbohydrate": "10"}
+    ]
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    response = _log(
+        {
+            **FOOD,
+            "name": "Милти Уха с Лососем",
+            "food_id": 32564525,
+            "serving_id": 29443488,
+            "number_of_units": 1,
+            "target": "fatsecret",
+        }
+    )
+    body = response.json()
+    assert body["ok"] is True
+    assert body["line_count"] == 1
+    assert body["logged_source"] == "food_entries.get"
+    assert body["logged"]["kcal"] == 180
+    assert body.get("hint") in (None, "")
+    creates = [call for call in fake.calls if call["params"]["method"] == "food_entry.create"]
+    assert len(creates) == 1
+    assert creates[0]["params"]["food_id"] == 32564525
+    assert creates[0]["params"]["serving_id"] == 29443488
+    assert creates[0]["params"]["number_of_units"] == 1
+    assert creates[0]["params"]["food_entry_name"] == "Милти Уха с Лососем"
+    assert "foods.search" not in _wire_methods(fake)
+
+
+def test_diary_name_match_is_one_line_and_mine_lists_it(monkeypatch):
+    pet_fatsecret_write.clear_user_food_cache()
+    pet_fatsecret_write.set_history_days(1)
+    fake = FakeFatSecret()
+    fake.premier_lists = True
+    day_int = (date(2026, 12, 15) - date(1970, 1, 1)).days
+    fake.diary_by_date = {
+        day_int: [
+            {
+                "food_id": "32564525",
+                "serving_id": "29443488",
+                "food_entry_name": "Милти Уха с Лососём",
+                "number_of_units": "1",
+                "food_entry_description": "250 g",
+                "calories": "180",
+                "protein": "14",
+                "fat": "8",
+                "carbohydrate": "10",
+            }
+        ]
+    }
+    fake.read_back_rows = [
+        {"food_entry_id": "333", "calories": "90", "protein": "7", "fat": "4", "carbohydrate": "5"}
+    ]
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    logged = _log({**FOOD, "name": "уха с лососем", "grams": 125, "target": "fatsecret"}).json()
+    assert logged["ok"] is True
+    assert logged["line_count"] == 1
+    assert logged["matched_food"]["food_id"] == "32564525"
+    assert logged["matched_food"]["serving_id"] == "29443488"
+    assert logged["logged"]["kcal"] == 90
+    creates = [call for call in fake.calls if call["params"]["method"] == "food_entry.create"]
+    assert len(creates) == 1
+    assert creates[0]["params"]["number_of_units"] == 0.5
+    assert creates[0]["params"]["food_entry_name"] == "уха с лососем"
+    mine = client.get("/api/pet/food/mine", params={"q": "Лососем"}).json()
+    assert mine["ok"] is True
+    assert mine["items"][0]["food_id"] == "32564525"
+    assert mine["items"][0]["serving_id"] == "29443488"
+
+
+def test_gram_diary_entry_uses_gram_units(monkeypatch):
+    pet_fatsecret_write.clear_user_food_cache()
+    pet_fatsecret_write.set_history_days(1)
+    fake = FakeFatSecret()
+    fake.premier_lists = True
+    day_int = (date(2026, 12, 15) - date(1970, 1, 1)).days
+    fake.diary_by_date = {
+        day_int: [
+            {
+                "food_id": "34212",
+                "serving_id": "56943",
+                "food_entry_name": "Olive Oil",
+                "number_of_units": "22.8",
+                "food_entry_description": "100 g",
+                "calories": "201.6",
+                "protein": "0",
+                "fat": "22.8",
+                "carbohydrate": "0",
+            }
+        ]
+    }
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    body = _log({**FOOD, "name": "olive oil", "grams": 10, "protein": 0, "carbs": 0, "fat": 10, "target": "fatsecret", "dry_run": True}).json()
+    creates = [call for call in body["planned"]["calls"] if call["method"] == "food_entry.create"]
+    assert len(creates) == 1
+    assert creates[0]["params"]["number_of_units"] == 10
+    assert creates[0]["params"]["food_id"] == 34212
+
+
+def test_unknown_name_falls_back_to_three_lines_with_hint(monkeypatch):
+    fake = FakeFatSecret()
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    response = _log({**FOOD, "target": "auto", "dry_run": True})
+    body = response.json()
+    writes = [call for call in body["planned"]["calls"] if call["method"] == "food_entry.create"]
+    assert len(writes) == 3
+    assert "одной строкой" in body["planned"]["hint"].lower()
+
+
+def test_error_12_is_retried(monkeypatch):
+    pet_fatsecret_write.clear_user_food_cache()
+    pet_fatsecret_write.set_history_days(1)
+    monkeypatch.setattr(pet_fatsecret_write.time, "sleep", lambda *_args, **_kwargs: None)
+    fake = FakeFatSecret()
+    fake.error12_left = 1
+    fake.premier_lists = False
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    response = _log({**FOOD, "target": "auto", "dry_run": True})
+    assert response.status_code == 200
+    recent = [call for call in fake.calls if call["params"].get("method") == "foods.get_recently_eaten"]
+    assert len(recent) == 2
 
 
 def test_log_validation():
