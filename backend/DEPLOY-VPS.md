@@ -86,7 +86,7 @@ systemctl restart podchet-kalloriy
 
 ## Запись еды «Робот-питомец» в FatSecret
 
-`POST /api/pet/food/log` больше не вызывает `food.create.v2`: на ключе Basic этот метод отвечает Error 10 (Unknown method), он только Premier. Дневник пишется через `foods.search` (метод `foods.search`, без `region` и `language` — на Basic это база US/English), `food.get.v2` и `food_entry.create`. Имя блюда уходит в `food_entry_name`. КБЖУ набираются из готовых продуктов, калории могут отличаться на несколько процентов — поле `deviation_percent` в ответе. Если FatSecret отказывает, строка остаётся в журнале хаба. `dry_run: true` показывает точные параметры вызовов и не создаёт строку дневника.
+`POST /api/pet/food/log` больше не вызывает `food.create.v2`: на ключе Basic этот метод отвечает Error 10 (Unknown method), он только Premier. Дневник пишется через `foods.search` (метод `foods.search`, без `region` и `language` — на Basic это база US/English), `food.get.v2` и `food_entry.create`. Имя блюда уходит в `food_entry_name`. КБЖУ набираются из готовых продуктов. Если `measurement_description` порции — `g` или `ml`, `number_of_units` — это граммы, не доля от 100 г. Калории могут отличаться на несколько процентов; после записи ответ берёт фактические КБЖУ из `food_entries.get` (`logged_source`). Поле `deviation_percent` считает отклонение от присланных чисел. Если FatSecret отказывает, строка остаётся в журнале хаба. `dry_run: true` показывает точные параметры вызовов и не создаёт строку дневника.
 
 ## Токен «Робот-питомец» (PET_API_TOKEN)
 

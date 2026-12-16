@@ -93,6 +93,24 @@ _DESC_NUTRIENTS = re.compile(
     r"Protein:\s*([0-9]+(?:\.[0-9]+)?)\s*g",
     re.IGNORECASE,
 )
+_PER_100 = re.compile(r"per\s+100\s*g", re.IGNORECASE)
+# "sugar-free popsicle" matches a sugar query and can look pure on a 4 kcal / 1 g carb ratio.
+_NAME_REJECT = (
+    "free",
+    "popsicle",
+    "cookie",
+    "candy",
+    "cereal",
+    "chocolate",
+    "drink",
+    "soda",
+    "bar",
+    "syrup",
+    "sauce",
+    "yogurt",
+    "yoghurt",
+)
+_METRIC_UNITS = {"g", "ml", "г", "мл"}
 
 _cache_lock = threading.Lock()
 _carrier_cache: dict[str, dict[str, Any]] = {}
@@ -300,22 +318,112 @@ def _parse_description(text: str) -> dict[str, float] | None:
     }
 
 
-def _score_hit(hit: dict[str, Any], macro: str, kcal_per_gram: float) -> float:
-    parsed = _parse_description(str(hit.get("food_description") or ""))
+def _folded_name(name: str) -> str:
+    return " ".join(str(name or "").casefold().split())
+
+
+def _name_ok(role: str, name: str) -> bool:
+    folded = _folded_name(name)
+    if not folded or any(bad in folded for bad in _NAME_REJECT):
+        return False
+    if role == "carb":
+        if folded in {"sugar", "sugars"}:
+            return True
+        return any(
+            token in folded
+            for token in ("granulated sugar", "sugar, granulated", "sugars, granulated", "white sugar")
+        )
+    if role == "fat":
+        return "oil" in folded
+    if role == "protein":
+        return any(token in folded for token in ("whey", "egg white", "protein isolate"))
+    return False
+
+
+def _per100_ok(role: str, per: dict[str, float]) -> bool:
+    """Reject foods whose per-100 g table is not the carrier we asked for.
+
+    A sugar-free popsicle can be ~4 kcal and ~1 g carb per 100 g, which is a
+    perfect 4 kcal/g carb ratio and still not sugar (~100 g carb, ~387 kcal).
+    """
+    kcal = per["kcal"]
+    protein = per["protein"]
+    fat = per["fat"]
+    carbs = per["carbohydrate"]
+    if role == "carb":
+        return carbs >= 95 and 360 <= kcal <= 420 and fat <= 1 and protein <= 1
+    if role == "fat":
+        return fat >= 95 and 800 <= kcal <= 920 and protein <= 1 and carbs <= 1
+    if role == "protein":
+        if "egg white" in _folded_name(per.get("name") or ""):
+            ratio = kcal / protein if protein else 99.0
+            return protein >= 10 and fat <= 2 and carbs <= 2 and 4.0 <= ratio <= 5.2
+        if protein < 75:
+            return False
+        ratio = kcal / protein if protein else 99.0
+        return 3.6 <= ratio <= 4.6 and fat <= 8 and carbs <= 10
+    return False
+
+
+def _description_per100(hit: dict[str, Any]) -> dict[str, float] | None:
+    text = str(hit.get("food_description") or "")
+    if not _PER_100.search(text):
+        return None
+    parsed = _parse_description(text)
     if not parsed:
-        return -1.0
-    amount = parsed.get(macro) or 0.0
-    total = parsed["protein"] + parsed["fat"] + parsed["carbohydrate"]
-    if amount <= 0 or total <= 0:
-        return -1.0
-    purity = amount / total
-    density_error = abs((parsed["kcal"] / amount) - kcal_per_gram) / kcal_per_gram
-    generic = 0.05 if str(hit.get("food_type") or "").strip().lower() == "generic" else 0.0
-    per_100 = 0.05 if "100" in str(hit.get("food_description") or "") else 0.0
-    return purity - 0.25 * density_error + generic + per_100
+        return None
+    parsed["name"] = str(hit.get("food_name") or "")
+    return parsed
 
 
-def _pick_serving(food: dict[str, Any], macro: str) -> dict[str, Any] | None:
+def _serving_per100(serving: dict[str, Any], name: str) -> dict[str, float] | None:
+    metric = _num(serving.get("metric_serving_amount"))
+    if metric <= 0:
+        return None
+    scale = 100.0 / metric
+    return {
+        "kcal": _num(serving.get("calories")) * scale,
+        "protein": _num(serving.get("protein")) * scale,
+        "fat": _num(serving.get("fat")) * scale,
+        "carbohydrate": _num(serving.get("carbohydrate")) * scale,
+        "name": name,
+    }
+
+
+def _serving_basis(serving: dict[str, Any]) -> float:
+    """How many ``number_of_units`` the serving's nutrition stands for.
+
+    When ``measurement_description`` is ``g`` or ``ml``, FatSecret treats
+    ``number_of_units`` as grams/ml, not as a multiple of the 100 g serving.
+    0.228 on a 100 g olive-oil serving was stored as 0.228 g. The nutrition
+    block is for ``metric_serving_amount`` of those units (usually 100).
+    A named portion (``measurement_description`` ``serving``) uses the
+    serving's own ``number_of_units``, usually 1.
+    """
+    measurement = str(serving.get("measurement_description") or "").strip().lower()
+    metric = _num(serving.get("metric_serving_amount"))
+    declared = _num(serving.get("number_of_units"))
+    if measurement in _METRIC_UNITS:
+        if metric > 0:
+            return metric
+        if declared > 0:
+            return declared
+        return 0.0
+    if declared > 0:
+        return declared
+    return 1.0
+
+
+def _hit_acceptable(hit: dict[str, Any], role: str) -> bool:
+    if not _name_ok(role, str(hit.get("food_name") or "")):
+        return False
+    per = _description_per100(hit)
+    if per is None:
+        return False
+    return _per100_ok(role, per)
+
+
+def _pick_serving(food: dict[str, Any], role: str, macro: str, name: str) -> dict[str, Any] | None:
     best: dict[str, Any] | None = None
     best_score: float | None = None
     for serving in _serving_list(food):
@@ -323,16 +431,19 @@ def _pick_serving(food: dict[str, Any], macro: str) -> dict[str, Any] | None:
         if sid in (None, "", 0, "0"):
             continue
         unit = str(serving.get("metric_serving_unit") or "").strip().lower()
-        amount = _num(serving.get("metric_serving_amount"))
-        if unit not in {"g", "ml", "г", "мл"} or amount <= 0:
+        if unit not in _METRIC_UNITS:
             continue
-        per = _num(serving.get(macro))
-        if per <= 0:
+        per100 = _serving_per100(serving, name)
+        if per100 is None or not _per100_ok(role, per100):
             continue
-        total = _num(serving.get("protein")) + _num(serving.get("fat")) + _num(serving.get("carbohydrate"))
-        purity = per / total if total > 0 else 0.0
-        closeness = -abs(amount - 100.0) / 100.0
-        score = purity + 0.01 * closeness
+        if _num(serving.get(macro)) <= 0 or _serving_basis(serving) <= 0:
+            continue
+        measurement = str(serving.get("measurement_description") or "").strip().lower()
+        metric = _num(serving.get("metric_serving_amount"))
+        score = 0.0
+        if measurement in _METRIC_UNITS:
+            score += 2.0
+        score -= abs(metric - 100.0) / 100.0
         if best is None or best_score is None or score > best_score:
             best = serving
             best_score = score
@@ -376,12 +487,67 @@ def _api(client: Any, params: dict[str, Any], *, http: str) -> Any:
         return call(dict(params))
 
 
-def _call_record(params: dict[str, Any], *, http: str, executed: bool) -> dict[str, Any]:
-    return {
+def _call_record(params: dict[str, Any], *, http: str, executed: bool, **extra: Any) -> dict[str, Any]:
+    record = {
         "method": params["method"],
         "http": http,
         "executed": executed,
         "params": dict(params),
+    }
+    record.update(extra)
+    return record
+
+
+def _food_entry_rows(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [_as_dict(item) for item in payload if _as_dict(item)]
+    data = _as_dict(payload)
+    raw = data.get("food_entries", data)
+    block = _as_dict(raw) if not isinstance(raw, list) else {"food_entry": raw}
+    entries = block.get("food_entry") if isinstance(block, dict) else None
+    if isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, list):
+        return []
+    return [_as_dict(item) for item in entries if _as_dict(item)]
+
+
+def _read_stored(
+    client: Any,
+    day: date,
+    entry_ids: list[str],
+    calls: list[dict[str, Any]],
+) -> dict[str, float] | None:
+    """Sum calories and macros FatSecret actually stored for these entry ids."""
+    wanted = {str(item) for item in entry_ids}
+    last_error: Exception | None = None
+    payload: Any = None
+    used: dict[str, Any] | None = None
+    for method in ("food_entries.get", "food_entries.get.v2"):
+        params = {"method": method, "date": date_int(day), "format": "json"}
+        try:
+            payload = _api(client, params, http="GET")
+        except PetFatSecretError as exc:
+            last_error = exc
+            continue
+        except Exception as exc:
+            last_error = exc
+            continue
+        used = params
+        break
+    if used is None:
+        if last_error is not None:
+            raise _guard(last_error) from last_error
+        return None
+    calls.append(_call_record(used, http="GET", executed=True))
+    rows = [row for row in _food_entry_rows(payload) if str(row.get("food_entry_id") or "") in wanted]
+    if len(rows) < len(wanted):
+        return None
+    return {
+        "kcal": round(sum(_num(row.get("calories")) for row in rows), 2),
+        "protein": round(sum(_num(row.get("protein")) for row in rows), 2),
+        "fat": round(sum(_num(row.get("fat")) for row in rows), 2),
+        "carbs": round(sum(_num(row.get("carbohydrate") if row.get("carbohydrate") not in (None, "") else row.get("carbs")) for row in rows), 2),
     }
 
 
@@ -429,7 +595,6 @@ def _resolve_carrier(client: Any, spec: dict[str, Any], calls: list[dict[str, An
     if cached is not None:
         return dict(cached)
     macro = str(spec["macro"])
-    ideal = float(spec["kcal_per_gram"])
     ranked: list[dict[str, Any]] = []
     for query in spec["queries"]:
         params = _search_params(str(query))
@@ -440,13 +605,10 @@ def _resolve_carrier(client: Any, spec: dict[str, Any], calls: list[dict[str, An
         except Exception as exc:
             raise _guard(exc) from exc
         calls.append(_call_record(params, http="GET", executed=True))
-        hits = [hit for hit in _food_list(payload) if _score_hit(hit, macro, ideal) > 0]
+        hits = [hit for hit in _food_list(payload) if _hit_acceptable(hit, role)]
         ranked.extend(hits)
         if hits:
-            best_hit = max(hits, key=lambda hit: _score_hit(hit, macro, ideal))
-            if _score_hit(best_hit, macro, ideal) >= 0.9:
-                break
-    ranked.sort(key=lambda hit: _score_hit(hit, macro, ideal), reverse=True)
+            break
     if not ranked:
         quoted = ", ".join(str(query) for query in spec["queries"])
         raise PetFatSecretError(
@@ -469,16 +631,24 @@ def _resolve_carrier(client: Any, spec: dict[str, Any], calls: list[dict[str, An
         food = _as_dict(food_payload.get("food") if isinstance(food_payload, dict) else food_payload)
         if not food:
             food = _as_dict(food_payload)
-        serving = _pick_serving(food, str(spec["macro"]))
+        food_name = str(food.get("food_name") or hit.get("food_name") or "")
+        if not _name_ok(role, food_name):
+            continue
+        serving = _pick_serving(food, role, macro, food_name)
         if serving is None:
+            continue
+        basis = _serving_basis(serving)
+        if basis <= 0:
             continue
         carrier = {
             "role": role,
             "query": spec["queries"][0],
             "macro": spec["macro"],
             "food_id": food_id,
-            "food_name": str(food.get("food_name") or hit.get("food_name") or spec["queries"][0]),
+            "food_name": food_name,
             "serving_id": _as_api_id(serving.get("serving_id")),
+            "measurement": str(serving.get("measurement_description") or "").strip().lower(),
+            "basis": basis,
             "protein": _num(serving.get("protein")),
             "fat": _num(serving.get("fat")),
             "carbohydrate": _num(serving.get("carbohydrate")),
@@ -522,39 +692,48 @@ def _allocate(carriers: list[dict[str, Any]], fields: dict[str, Any]) -> list[di
         carrier = by_role.get("carb") or next(iter(by_role.values()))
         kcal = _num(fields.get("kcal"))
         grams = _num(fields.get("grams"))
+        basis = _num(carrier.get("basis")) or 1.0
         if kcal > 0 and carrier["kcal"] > 0:
-            units = kcal / carrier["kcal"]
+            units = kcal * basis / carrier["kcal"]
+        elif carrier.get("measurement") in _METRIC_UNITS and grams > 0:
+            units = grams
         elif carrier["metric_grams"] > 0 and grams > 0:
-            units = grams / carrier["metric_grams"]
+            units = grams / carrier["metric_grams"] * basis
         else:
-            units = 1.0
+            units = basis
         return [{**carrier, "units": round(units, 4)}]
     chosen: list[dict[str, Any]] = []
     for role in order:
         carrier = by_role[role]
         macro = str(carrier["macro"])
         per = _num(carrier.get(macro))
-        if per <= 0 or remaining[macro] <= 0.05:
+        basis = _num(carrier.get("basis")) or 1.0
+        if per <= 0 or basis <= 0 or remaining[macro] <= 0.05:
             continue
-        units = round(remaining[macro] / per, 4)
+        units = round(remaining[macro] * basis / per, 4)
         if units <= 0:
             continue
         for key in ("protein", "fat", "carbohydrate"):
-            remaining[key] = max(0.0, remaining[key] - units * _num(carrier.get(key)))
+            remaining[key] = max(0.0, remaining[key] - units / basis * _num(carrier.get(key)))
         chosen.append({**carrier, "units": units})
     if not chosen:
         raise PetFatSecretError("Не удалось подобрать порции FatSecret под переданные КБЖУ", fallback=True)
     return chosen
 
 
+def _portion_scale(portion: dict[str, Any]) -> float:
+    basis = _num(portion.get("basis")) or 1.0
+    return _num(portion.get("units")) / basis
+
+
 def _totals(portions: list[dict[str, Any]]) -> dict[str, float]:
     kcal = protein = fat = carbs = 0.0
     for portion in portions:
-        units = _num(portion.get("units"))
-        kcal += units * _num(portion.get("kcal"))
-        protein += units * _num(portion.get("protein"))
-        fat += units * _num(portion.get("fat"))
-        carbs += units * _num(portion.get("carbohydrate"))
+        scale = _portion_scale(portion)
+        kcal += scale * _num(portion.get("kcal"))
+        protein += scale * _num(portion.get("protein"))
+        fat += scale * _num(portion.get("fat"))
+        carbs += scale * _num(portion.get("carbohydrate"))
     return {
         "kcal": round(kcal, 2),
         "protein": round(protein, 2),
@@ -589,7 +768,8 @@ def _note(deviation: dict[str, float]) -> str:
         "белок, жир и углеводы, у каждой строки то же имя блюда. "
         f"Калории отличаются от присланных на {deviation['kcal']:+.2f}%: "
         "у food_entry.create нет поля калорий, они считаются из таблицы продукта. "
-        "Белки, жиры и углеводы подгоняются граммами number_of_units. "
+        "Для порции с measurement_description g/ml number_of_units — это граммы, не доли от 100 г. "
+        "Белки, жиры и углеводы подгоняются этим числом. "
         "foods.search вызывается как method=foods.search без region и language: "
         "на Basic это US/English, кириллический запрос возвращает чужие продукты."
     )
@@ -629,14 +809,22 @@ def plan_log(client: Any, fields: dict[str, Any], *, execute_writes: bool) -> di
     food_ids: list[str] = []
     if execute_writes:
         try:
-            for params in create_params:
+            for params, portion in zip(create_params, portions):
                 try:
                     payload = _api(client, params, http="POST")
                 except PetFatSecretError:
                     raise
                 except Exception as exc:
                     raise _guard(exc) from exc
-                calls.append(_call_record(params, http="POST", executed=True))
+                calls.append(
+                    _call_record(
+                        params,
+                        http="POST",
+                        executed=True,
+                        serving_measurement=portion.get("measurement") or "",
+                        unit_basis=portion.get("basis"),
+                    )
+                )
                 created_ids.append(_entry_id(payload))
                 food_ids.append(str(params["food_id"]))
         except PetFatSecretError as exc:
@@ -644,19 +832,41 @@ def plan_log(client: Any, fields: dict[str, Any], *, execute_writes: bool) -> di
             exc.planned = {"calls": calls}
             raise
     else:
-        for params in create_params:
-            calls.append(_call_record(params, http="POST", executed=False))
+        for params, portion in zip(create_params, portions):
+            calls.append(
+                _call_record(
+                    params,
+                    http="POST",
+                    executed=False,
+                    serving_measurement=portion.get("measurement") or "",
+                    unit_basis=portion.get("basis"),
+                )
+            )
             food_ids.append(str(params["food_id"]))
-    logged = _totals(portions)
+    planned = _totals(portions)
+    actual: dict[str, float] | None = None
+    read_error: str | None = None
+    if execute_writes and created_ids:
+        try:
+            actual = _read_stored(client, day, created_ids, calls)
+        except PetFatSecretError as exc:
+            read_error = exc.message
+        except Exception as exc:
+            read_error = explain_fatsecret_error(exc)
+    logged = actual if actual is not None else planned
     deviation = _deviation(logged, fields)
     logged_out = {"name": fields["name"], **logged}
     result: dict[str, Any] = {
         "calls": calls,
         "logged": logged_out,
+        "planned_logged": {"name": fields["name"], **planned},
+        "logged_source": "food_entries.get" if actual is not None else "planned",
         "requested": _requested(fields),
         "deviation_percent": deviation,
         "note": _note(deviation),
     }
+    if read_error:
+        result["read_back_error"] = read_error
     if execute_writes:
         result["fatsecret_food_id"] = food_ids[0]
         result["fatsecret_food_ids"] = food_ids

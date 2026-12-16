@@ -56,19 +56,65 @@ def _described(food_id: str, name: str, calories: str, fat: str, carbs: str, pro
 
 
 _CATALOG = {
-    "whey protein isolate": _described("501", "Whey Protein Isolate", "40", "0.00", "0.00", "10.00"),
+    "whey protein isolate": _described("501", "Whey Protein Isolate", "370", "1.00", "3.00", "90.00"),
     "egg white": _described("511", "Egg White", "52", "0.20", "0.70", "11.00"),
-    "olive oil": _described("502", "Olive Oil", "90", "10.00", "0.00", "0.00"),
-    "granulated sugar": _described("503", "Granulated Sugar", "40", "0.00", "10.00", "0.00"),
-    "white sugar": _described("513", "White Sugar", "39", "0.00", "10.00", "0.00"),
+    "olive oil": _described("502", "Olive Oil", "884", "100.00", "0.00", "0.00"),
+    "granulated sugar": _described("503", "Granulated Sugar", "387", "0.00", "100.00", "0.00"),
+    "white sugar": _described("513", "White Sugar", "387", "0.00", "100.00", "0.00"),
 }
 
+_POPSICLE = _described("39659", "Popsicle (sugar-free)", "4", "0.00", "1.00", "0.00")
 _DISTRACTOR = _described("900", "Milk", "60", "3.20", "4.80", "3.20")
 
 _SERVINGS = {
-    "501": {"serving_id": "901", "calories": "40", "protein": "10", "fat": "0", "carbohydrate": "0"},
-    "502": {"serving_id": "902", "calories": "90", "protein": "0", "fat": "10", "carbohydrate": "0"},
-    "503": {"serving_id": "903", "calories": "40", "protein": "0", "fat": "0", "carbohydrate": "10"},
+    "501": {
+        "food_name": "Whey Protein Isolate",
+        "serving_id": "901",
+        "serving_description": "1 serving",
+        "measurement_description": "serving",
+        "number_of_units": "1",
+        "metric_serving_amount": "100",
+        "calories": "370",
+        "protein": "90",
+        "fat": "1",
+        "carbohydrate": "3",
+    },
+    "502": {
+        "food_name": "Olive Oil",
+        "serving_id": "902",
+        "serving_description": "100 g",
+        "measurement_description": "g",
+        "number_of_units": "100",
+        "metric_serving_amount": "100",
+        "calories": "884",
+        "protein": "0",
+        "fat": "100",
+        "carbohydrate": "0",
+    },
+    "503": {
+        "food_name": "Granulated Sugar",
+        "serving_id": "903",
+        "serving_description": "100 g",
+        "measurement_description": "g",
+        "number_of_units": "100",
+        "metric_serving_amount": "100",
+        "calories": "387",
+        "protein": "0",
+        "fat": "0",
+        "carbohydrate": "100",
+    },
+    "39659": {
+        "food_name": "Popsicle (sugar-free)",
+        "serving_id": "959",
+        "serving_description": "100 g",
+        "measurement_description": "g",
+        "number_of_units": "100",
+        "metric_serving_amount": "100",
+        "calories": "4",
+        "protein": "0",
+        "fat": "0",
+        "carbohydrate": "1",
+    },
 }
 
 
@@ -82,6 +128,7 @@ class FakeFatSecret:
         self.calls: list[dict] = []
         self.diary = _Diary()
         self._next_entry = 333
+        self.read_back_rows: list[dict] | None = None
 
     def _call(self, params, method="GET", **kwargs):
         recorded = {"method": method, "params": dict(params)}
@@ -99,30 +146,35 @@ class FakeFatSecret:
             query = params.get("search_expression")
             if query not in _CATALOG:
                 return {"foods": {"food": [], "total_results": "0"}}
-            return {"foods": {"food": [_CATALOG[query], _DISTRACTOR], "total_results": "2"}}
+            foods = [_CATALOG[query], _DISTRACTOR]
+            if query == "granulated sugar":
+                foods = [_POPSICLE, _CATALOG[query], _DISTRACTOR]
+            return {"foods": {"food": foods, "total_results": str(len(foods))}}
         if api == "food.get.v2":
             food_id = str(params.get("food_id"))
             serving = _SERVINGS[food_id]
+            nutrients = {key: serving[key] for key in ("calories", "protein", "fat", "carbohydrate")}
             return {
                 "food": {
                     "food_id": food_id,
-                    "food_name": "carrier",
+                    "food_name": serving["food_name"],
                     "servings": {
                         "serving": [
                             {
                                 "serving_id": "0",
                                 "metric_serving_amount": "100",
                                 "metric_serving_unit": "g",
-                                **{key: serving[key] for key in ("calories", "protein", "fat", "carbohydrate")},
+                                "measurement_description": "g",
+                                **nutrients,
                             },
                             {
                                 "serving_id": serving["serving_id"],
-                                "metric_serving_amount": "100",
+                                "serving_description": serving["serving_description"],
+                                "measurement_description": serving["measurement_description"],
+                                "number_of_units": serving["number_of_units"],
+                                "metric_serving_amount": serving["metric_serving_amount"],
                                 "metric_serving_unit": "g",
-                                "calories": serving["calories"],
-                                "protein": serving["protein"],
-                                "fat": serving["fat"],
-                                "carbohydrate": serving["carbohydrate"],
+                                **nutrients,
                             },
                         ]
                     },
@@ -132,6 +184,8 @@ class FakeFatSecret:
             entry_id = self._next_entry
             self._next_entry += 1
             return {"food_entry_id": {"value": str(entry_id)}}
+        if api in {"food_entries.get", "food_entries.get.v2"}:
+            return {"food_entries": {"food_entry": list(self.read_back_rows or [])}}
         raise AssertionError(f"unexpected method {api}")
 
 
@@ -173,7 +227,7 @@ def test_pet_health_version_and_open_when_token_unset():
     body = response.json()
     hub = client.get("/health").json()
     assert body["ok"] is True
-    assert body["version"] == "1.4.73"
+    assert body["version"] == "1.4.74"
     assert body["version"] == hub["version"]
     assert body["fatsecret_connected"] is False
     assert body["fatsecret_write_available"] is False
@@ -220,6 +274,11 @@ def _wire_methods(fake: FakeFatSecret) -> list[str]:
 
 def test_log_fatsecret_success_then_collect(monkeypatch):
     fake = FakeFatSecret()
+    fake.read_back_rows = [
+        {"food_entry_id": "333", "calories": "115", "protein": "28", "fat": "0", "carbohydrate": "0"},
+        {"food_entry_id": "334", "calories": "45", "protein": "0", "fat": "5", "carbohydrate": "0"},
+        {"food_entry_id": "335", "calories": "20", "protein": "0", "fat": "0", "carbohydrate": "6"},
+    ]
     seen: dict = {}
 
     async def _collect(target):
@@ -241,12 +300,14 @@ def test_log_fatsecret_success_then_collect(monkeypatch):
     assert body["journal_id"]
     assert "error" not in body
     assert body["logged"]["name"] == "Творог"
+    assert body["logged_source"] == "food_entries.get"
     assert body["logged"]["protein"] == 28
     assert body["logged"]["fat"] == 5
     assert body["logged"]["carbs"] == 6
-    assert body["logged"]["kcal"] == 181
+    assert body["logged"]["kcal"] == 180
+    assert body["planned_logged"]["kcal"] == 176.17
     assert body["deviation_percent"]["protein"] == 0
-    assert body["deviation_percent"]["kcal"] == 0.56
+    assert body["deviation_percent"]["kcal"] == 0
     assert "food.create" in body["note"]
     assert seen["day"] == date(2026, 12, 15)
 
@@ -256,7 +317,9 @@ def test_log_fatsecret_success_then_collect(monkeypatch):
     assert [call["method"] for call in creates] == ["POST", "POST", "POST"]
     assert [call["params"]["food_entry_name"] for call in creates] == ["Творог", "Творог", "Творог"]
     assert [call["params"]["serving_id"] for call in creates] == [901, 902, 903]
-    assert [call["params"]["number_of_units"] for call in creates] == [2.8, 0.5, 0.6]
+    assert [call["params"]["food_id"] for call in creates] == [501, 502, 503]
+    assert 39659 not in [call["params"]["food_id"] for call in creates]
+    assert [call["params"]["number_of_units"] for call in creates] == [0.3111, 4.6889, 5.0667]
     assert creates[0]["params"]["meal"] == "lunch"
     assert creates[0]["params"]["date"] == (date(2026, 12, 15) - date(1970, 1, 1)).days
     assert all("region" not in call["params"] and "language" not in call["params"] for call in fake.calls)
@@ -412,12 +475,40 @@ def test_dry_run_shows_exact_calls_without_writing(monkeypatch):
     ]
     assert [call["params"]["food_id"] for call in writes] == [501, 502, 503]
     assert [call["params"]["serving_id"] for call in writes] == [901, 902, 903]
-    assert [call["params"]["number_of_units"] for call in writes] == [2.8, 0.5, 0.6]
+    assert [call["params"]["number_of_units"] for call in writes] == [0.3111, 4.6889, 5.0667]
+    assert [call["serving_measurement"] for call in writes] == ["serving", "g", "g"]
+    assert body["planned"]["logged"]["kcal"] == body["planned"]["planned_logged"]["kcal"] == 176.17
+    assert "food_entries.get" not in _wire_methods(fake)
     assert writes[0]["params"]["meal"] == "lunch"
     assert writes[0]["params"]["date"] == (date(2026, 12, 15) - date(1970, 1, 1)).days
     assert writes[0]["params"]["method"] == "food_entry.create"
     assert "food_entry.create" not in _wire_methods(fake)
     assert journal.for_date(DAY) == []
+
+
+def test_gram_measurement_units_are_grams_and_dry_run_matches(monkeypatch):
+    """Olive oil 100 g serving: 22.8 g of fat is number_of_units 22.8, not 0.228."""
+    fake = FakeFatSecret()
+    monkeypatch.setattr(pet_router, "build_client", lambda: fake)
+    monkeypatch.setattr("fatsecret_client.load_tokens", lambda: ("tok", "sec"))
+    payload = {**FOOD, "protein": 0, "carbs": 0, "fat": 22.8, "kcal": 202, "target": "fatsecret"}
+    preview = _log({**payload, "dry_run": True}).json()
+    preview_units = [
+        call["params"]["number_of_units"]
+        for call in preview["planned"]["calls"]
+        if call["method"] == "food_entry.create"
+    ]
+    assert preview_units == [22.8]
+    assert preview["planned"]["calls"][-1]["serving_measurement"] == "g"
+    assert preview["planned"]["calls"][-1]["unit_basis"] == 100
+    assert "food_entries.get" not in _wire_methods(fake)
+
+    written = _log(payload).json()
+    assert written["ok"] is True
+    creates = [call for call in fake.calls if call["params"]["method"] == "food_entry.create"]
+    assert [call["params"]["number_of_units"] for call in creates] == [22.8]
+    assert creates[0]["params"]["food_id"] == 502
+    assert written["logged_source"] == "planned"
 
 
 def test_dry_run_hub_when_fatsecret_disconnected():
