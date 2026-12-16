@@ -35,7 +35,8 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from datetime import date
+import time
+from datetime import date, timedelta
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,26 @@ _METRIC_UNITS = {"g", "ml", "г", "мл"}
 
 _cache_lock = threading.Lock()
 _carrier_cache: dict[str, dict[str, Any]] = {}
+_throttle_lock = threading.Lock()
+_last_call_at = 0.0
+_MIN_GAP = 0.35
+_USER_LOCK = threading.Lock()
+_USER_FOODS: list[dict[str, Any]] = []
+_USER_FETCHED_AT = 0.0
+_USER_TTL = 6 * 60 * 60
+_HISTORY_DAYS = 60
+_UNAVAILABLE_METHODS: set[str] = set()
+_LIST_METHODS = (
+    "foods.get_recently_eaten",
+    "foods.get_most_eaten",
+    "foods.get_favorites",
+)
+_ONE_LINE_HINT = (
+    "Одной строкой это блюдо не найдено в дневнике FatSecret. "
+    "Запись собрана из трёх продуктов. "
+    "Добавьте блюдо один раз в приложении FatSecret — следующие такие записи будут одной строкой."
+)
+_GRAMS_IN_TEXT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:g|гр|г)\b", re.IGNORECASE)
 
 
 class PetFatSecretError(Exception):
@@ -127,6 +148,33 @@ class PetFatSecretError(Exception):
 def clear_carrier_cache() -> None:
     with _cache_lock:
         _carrier_cache.clear()
+
+
+def set_min_gap(seconds: float) -> None:
+    global _MIN_GAP
+    _MIN_GAP = max(0.0, float(seconds))
+
+
+def set_history_days(days: int) -> None:
+    global _HISTORY_DAYS
+    _HISTORY_DAYS = max(0, int(days))
+
+
+def clear_user_food_cache() -> None:
+    global _USER_FETCHED_AT
+    with _USER_LOCK:
+        _USER_FOODS.clear()
+        _USER_FETCHED_AT = 0.0
+        _UNAVAILABLE_METHODS.clear()
+
+
+def remember_user_foods(foods: list[dict[str, Any]]) -> None:
+    """Mark the in-memory catalog fresh. Tests use this so a log does not scan 60 days."""
+    global _USER_FETCHED_AT
+    with _USER_LOCK:
+        _USER_FOODS.clear()
+        _USER_FOODS.extend(foods)
+        _USER_FETCHED_AT = time.monotonic()
 
 
 def tokens_present() -> bool:
@@ -477,14 +525,61 @@ def _entry_id(payload: Any) -> str:
     raise PetFatSecretError("FatSecret не вернул food_entry_id", fallback=True)
 
 
-def _api(client: Any, params: dict[str, Any], *, http: str) -> Any:
-    call = getattr(client, "_call", None)
-    if call is None:
-        raise PetFatSecretError("Клиент FatSecret не умеет вызывать методы Platform API", fallback=True)
+def _error_code(exc: BaseException) -> int | None:
+    code = getattr(exc, "code", None)
+    try:
+        return int(code) if code is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_too_many(exc: BaseException) -> bool:
+    if _error_code(exc) == 12:
+        return True
+    text = str(exc).lower()
+    return "too many actions" in text or "error 12" in text
+
+
+def _is_unknown_method(exc: BaseException) -> bool:
+    if _error_code(exc) == 10:
+        return True
+    return "unknown method" in str(exc).lower()
+
+
+def _wait_gap() -> None:
+    global _last_call_at
+    with _throttle_lock:
+        now = time.monotonic()
+        wait = _MIN_GAP - (now - _last_call_at)
+        if wait < 0:
+            wait = 0.0
+        _last_call_at = now + wait
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _raw_call(call: Any, params: dict[str, Any], http: str) -> Any:
     try:
         return call(dict(params), method=http)
     except TypeError:
         return call(dict(params))
+
+
+def _api(client: Any, params: dict[str, Any], *, http: str) -> Any:
+    call = getattr(client, "_call", None)
+    if call is None:
+        raise PetFatSecretError("Клиент FatSecret не умеет вызывать методы Platform API", fallback=True)
+    delay = 0.5
+    for attempt in range(5):
+        _wait_gap()
+        try:
+            return _raw_call(call, params, http)
+        except Exception as exc:
+            if _is_too_many(exc) and attempt < 4:
+                time.sleep(delay)
+                delay = min(8.0, delay * 2)
+                continue
+            raise
 
 
 def _call_record(params: dict[str, Any], *, http: str, executed: bool, **extra: Any) -> dict[str, Any]:
@@ -784,13 +879,300 @@ def _requested(fields: dict[str, Any]) -> dict[str, float]:
     }
 
 
+def normalize_food_name(name: str) -> str:
+    text = str(name or "").casefold().replace("ё", "е").replace("Ё", "е")
+    text = re.sub(r"[^0-9a-zа-я]+", " ", text)
+    return " ".join(text.split())
+
+
+def _grams_in_text(text: str) -> float:
+    match = _GRAMS_IN_TEXT.search(text or "")
+    if not match:
+        return 0.0
+    try:
+        return float(match.group(1).replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def _food_from_diary_row(row: dict[str, Any], *, source: str) -> dict[str, Any] | None:
+    food_id = str(row.get("food_id") or "").strip()
+    serving_id = str(row.get("serving_id") or "").strip()
+    name = str(row.get("food_entry_name") or row.get("food_name") or "").strip()
+    if not food_id or not serving_id or not name:
+        return None
+    units = _num(row.get("number_of_units")) or 1.0
+    if units <= 0:
+        units = 1.0
+    desc = str(row.get("food_entry_description") or row.get("serving_description") or "")
+    grams = _grams_in_text(desc)
+    measurement = ""
+    metric = 0.0
+    grams_per_unit = 0.0
+    if units >= 20:
+        measurement = "g"
+        grams_per_unit = 1.0
+        metric = 100.0
+    elif grams > 0:
+        measurement = "serving"
+        grams_per_unit = grams / units
+        metric = grams
+    per = 1.0 / units
+    return {
+        "name": name,
+        "key": normalize_food_name(name),
+        "food_id": food_id,
+        "serving_id": serving_id,
+        "kcal": _num(row.get("calories")) * per,
+        "protein": _num(row.get("protein")) * per,
+        "fat": _num(row.get("fat")) * per,
+        "carbohydrate": _num(row.get("carbohydrate") if row.get("carbohydrate") not in (None, "") else row.get("carbs")) * per,
+        "grams_per_unit": grams_per_unit,
+        "measurement": measurement,
+        "metric_grams": metric,
+        "basis": 1.0,
+        "source": source,
+    }
+
+
+def _absorb_rows(found: dict[str, dict[str, Any]], rows: list[dict[str, Any]], *, source: str) -> None:
+    for row in rows:
+        food = _food_from_diary_row(row, source=source)
+        if food is None:
+            serving = _serving_list(row)
+            if serving and not row.get("serving_id"):
+                row = {**row, "serving_id": serving[0].get("serving_id")}
+                food = _food_from_diary_row(row, source=source)
+        if food is None:
+            continue
+        found[food["key"]] = food
+
+
+def _list_user_methods(client: Any, calls: list[dict[str, Any]], found: dict[str, dict[str, Any]]) -> None:
+    """Favorites, recent and most-eaten are Premier on this key and usually Error 10.
+
+    Diary history below is the Basic path that already contains the RU food ids.
+    """
+    for method in _LIST_METHODS:
+        if method in _UNAVAILABLE_METHODS:
+            continue
+        params = {"method": method, "format": "json"}
+        try:
+            payload = _api(client, params, http="GET")
+        except Exception as exc:
+            if _is_unknown_method(exc):
+                _UNAVAILABLE_METHODS.add(method)
+            else:
+                logger.warning("pet: %s skipped: %s", method, exc)
+            continue
+        calls.append(_call_record(params, http="GET", executed=True))
+        _absorb_rows(found, _food_list(payload), source=method)
+
+
+def _scan_diary(client: Any, calls: list[dict[str, Any]], found: dict[str, dict[str, Any]], today: date) -> None:
+    for offset in range(_HISTORY_DAYS):
+        day = today - timedelta(days=offset)
+        params = {"method": "food_entries.get", "date": date_int(day), "format": "json"}
+        try:
+            payload = _api(client, params, http="GET")
+        except Exception as exc:
+            logger.warning("pet: diary scan stopped at %s: %s", day.isoformat(), exc)
+            break
+        calls.append(_call_record(params, http="GET", executed=True))
+        _absorb_rows(found, _food_entry_rows(payload), source="diary")
+
+
+def _ensure_user_foods(client: Any, calls: list[dict[str, Any]], today: date) -> list[dict[str, Any]]:
+    global _USER_FETCHED_AT
+    with _USER_LOCK:
+        fresh = _USER_FETCHED_AT > 0 and (time.monotonic() - _USER_FETCHED_AT) < _USER_TTL
+        if fresh:
+            return list(_USER_FOODS)
+    found: dict[str, dict[str, Any]] = {}
+    _list_user_methods(client, calls, found)
+    _scan_diary(client, calls, found, today)
+    with _USER_LOCK:
+        _USER_FOODS.clear()
+        _USER_FOODS.extend(found.values())
+        _USER_FETCHED_AT = time.monotonic()
+        return list(_USER_FOODS)
+
+
+def match_user_food(foods: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    key = normalize_food_name(name)
+    if not key:
+        return None
+    exact = [food for food in foods if food.get("key") == key]
+    if exact:
+        return exact[0]
+    phrase = [food for food in foods if key in str(food.get("key") or "")]
+    if not phrase:
+        tokens = key.split()
+        phrase = [food for food in foods if tokens and all(token in str(food.get("key") or "") for token in tokens)]
+    if not phrase:
+        return None
+    phrase.sort(key=lambda food: len(str(food.get("key") or "")))
+    return phrase[0]
+
+
+def _enrich_measurement(client: Any, food: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str, Any]:
+    if food.get("measurement") or food.get("grams_per_unit"):
+        return food
+    params = _get_params(_as_api_id(food["food_id"]))
+    try:
+        payload = _api(client, params, http="GET")
+    except Exception as exc:
+        logger.warning("pet: food.get for %s skipped: %s", food.get("food_id"), exc)
+        return food
+    calls.append(_call_record(params, http="GET", executed=True))
+    body = _as_dict(payload.get("food") if isinstance(payload, dict) else payload)
+    if not body:
+        body = _as_dict(payload)
+    for serving in _serving_list(body):
+        if str(serving.get("serving_id") or "") != str(food.get("serving_id") or ""):
+            continue
+        basis = _serving_basis(serving) or 1.0
+        metric = _num(serving.get("metric_serving_amount"))
+        measurement = str(serving.get("measurement_description") or "").strip().lower()
+        updated = dict(food)
+        updated["measurement"] = measurement
+        updated["metric_grams"] = metric
+        if measurement in _METRIC_UNITS and metric > 0:
+            updated["grams_per_unit"] = 1.0
+            updated["basis"] = 1.0
+            per_gram = 1.0 / metric
+            updated["kcal"] = _num(serving.get("calories")) * per_gram
+            updated["protein"] = _num(serving.get("protein")) * per_gram
+            updated["fat"] = _num(serving.get("fat")) * per_gram
+            updated["carbohydrate"] = _num(serving.get("carbohydrate")) * per_gram
+        else:
+            updated["basis"] = 1.0
+            updated["grams_per_unit"] = metric / basis if metric > 0 else 0.0
+            per_unit = 1.0 / basis
+            updated["kcal"] = _num(serving.get("calories")) * per_unit
+            updated["protein"] = _num(serving.get("protein")) * per_unit
+            updated["fat"] = _num(serving.get("fat")) * per_unit
+            updated["carbohydrate"] = _num(serving.get("carbohydrate")) * per_unit
+        return updated
+    return food
+
+
+def units_for_grams(food: dict[str, Any], grams: float, number_of_units: float | None = None) -> float:
+    if number_of_units is not None and number_of_units > 0:
+        return round(float(number_of_units), 4)
+    measurement = str(food.get("measurement") or "")
+    if measurement in _METRIC_UNITS:
+        return round(float(grams), 4)
+    per = _num(food.get("grams_per_unit")) or _num(food.get("metric_grams"))
+    basis = _num(food.get("basis")) or 1.0
+    if per > 0:
+        return round(float(grams) / per * (basis if measurement not in _METRIC_UNITS else 1.0), 4)
+    return 1.0
+
+
+def _portion_from_food(food: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    units = units_for_grams(food, _num(fields.get("grams")), fields.get("number_of_units"))
+    return {
+        "food_id": _as_api_id(food["food_id"]),
+        "serving_id": _as_api_id(food["serving_id"]),
+        "units": units,
+        "basis": _num(food.get("basis")) or 1.0,
+        "measurement": food.get("measurement") or "",
+        "kcal": _num(food.get("kcal")),
+        "protein": _num(food.get("protein")),
+        "fat": _num(food.get("fat")),
+        "carbohydrate": _num(food.get("carbohydrate")),
+    }
+
+
+def _explicit_food(fields: dict[str, Any]) -> dict[str, Any] | None:
+    food_id = str(fields.get("food_id") or "").strip()
+    serving_id = str(fields.get("serving_id") or "").strip()
+    if not food_id and not serving_id:
+        return None
+    if not food_id or not serving_id:
+        raise PetFatSecretError("food_id и serving_id указываются вместе", fallback=False)
+    return {
+        "name": fields["name"],
+        "key": normalize_food_name(fields["name"]),
+        "food_id": food_id,
+        "serving_id": serving_id,
+        "kcal": 0.0,
+        "protein": 0.0,
+        "fat": 0.0,
+        "carbohydrate": 0.0,
+        "grams_per_unit": 0.0,
+        "measurement": "",
+        "metric_grams": 0.0,
+        "basis": 1.0,
+        "source": "request",
+    }
+
+
+def _try_one_line(
+    client: Any,
+    fields: dict[str, Any],
+    calls: list[dict[str, Any]],
+    today: date,
+) -> dict[str, Any] | None:
+    explicit = _explicit_food(fields)
+    if explicit is not None:
+        if fields.get("number_of_units") in (None, "", 0):
+            explicit = _enrich_measurement(client, explicit, calls)
+        return {"portion": _portion_from_food(explicit, fields), "matched": explicit}
+    foods = _ensure_user_foods(client, calls, today)
+    found = match_user_food(foods, str(fields.get("name") or ""))
+    if found is None:
+        return None
+    found = _enrich_measurement(client, found, calls)
+    return {"portion": _portion_from_food(found, fields), "matched": found}
+
+
+def list_user_foods(client: Any, query: str, today: date | None = None) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    foods = _ensure_user_foods(client, calls, today or date.today())
+    key = normalize_food_name(query)
+    if key:
+        foods = [
+            food
+            for food in foods
+            if key == food.get("key") or key in str(food.get("key") or "") or all(
+                token in str(food.get("key") or "") for token in key.split()
+            )
+        ]
+    foods = sorted(foods, key=lambda food: str(food.get("name") or ""))[:50]
+    return [
+        {
+            "name": food["name"],
+            "food_id": food["food_id"],
+            "serving_id": food["serving_id"],
+            "kcal": round(_num(food.get("kcal")), 2),
+            "protein": round(_num(food.get("protein")), 2),
+            "fat": round(_num(food.get("fat")), 2),
+            "carbs": round(_num(food.get("carbohydrate")), 2),
+            "grams": round(_num(food.get("grams_per_unit")), 2) or None,
+            "measurement": food.get("measurement") or "",
+            "source": food.get("source") or "",
+        }
+        for food in foods
+    ]
+
+
 def plan_log(client: Any, fields: dict[str, Any], *, execute_writes: bool) -> dict[str, Any]:
     """Собрать вызовы Platform API. При execute_writes=False дневник не меняется."""
     day = fields["date"] if isinstance(fields["date"], date) else date.fromisoformat(str(fields["date"]))
     calls: list[dict[str, Any]] = []
+    hint: str | None = None
+    matched: dict[str, Any] | None = None
     try:
-        carriers = [_resolve_carrier(client, spec, calls) for spec in _needed_roles(fields)]
-        portions = _allocate(carriers, fields)
+        one = _try_one_line(client, fields, calls, day)
+        if one is not None:
+            portions = [one["portion"]]
+            matched = one["matched"]
+        else:
+            carriers = [_resolve_carrier(client, spec, calls) for spec in _needed_roles(fields)]
+            portions = _allocate(carriers, fields)
+            hint = _ONE_LINE_HINT
     except PetFatSecretError as exc:
         exc.planned = {"calls": calls}
         raise
@@ -864,7 +1246,17 @@ def plan_log(client: Any, fields: dict[str, Any], *, execute_writes: bool) -> di
         "requested": _requested(fields),
         "deviation_percent": deviation,
         "note": _note(deviation),
+        "line_count": len(portions),
     }
+    if hint:
+        result["hint"] = hint
+    if matched:
+        result["matched_food"] = {
+            "name": matched.get("name"),
+            "food_id": str(matched.get("food_id") or ""),
+            "serving_id": str(matched.get("serving_id") or ""),
+            "source": matched.get("source") or "",
+        }
     if read_error:
         result["read_back_error"] = read_error
     if execute_writes:

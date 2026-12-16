@@ -28,6 +28,7 @@ from pet_fatsecret_write import (
     delete_journal_entries,
     entry_ids_of,
     explain_fatsecret_error,
+    list_user_foods,
     log_custom_food,
     plan_log,
     tokens_present,
@@ -72,6 +73,9 @@ class PetFoodLogIn(BaseModel):
     date: str = ""
     target: str = "auto"
     dry_run: bool = False
+    food_id: str | int | None = None
+    serving_id: str | int | None = None
+    number_of_units: float | None = None
 
 
 def _finite(value: float, field: str) -> float:
@@ -112,6 +116,11 @@ def _validated(body: PetFoodLogIn) -> dict[str, Any]:
         "date": day.isoformat(),
         "target": target,
         "dry_run": bool(body.dry_run),
+        "food_id": str(body.food_id).strip() if body.food_id not in (None, "") else "",
+        "serving_id": str(body.serving_id).strip() if body.serving_id not in (None, "") else "",
+        "number_of_units": None
+        if body.number_of_units is None
+        else _finite(body.number_of_units, "number_of_units"),
     }
 
 
@@ -192,6 +201,9 @@ def _public_write(created: dict[str, Any]) -> dict[str, Any]:
         "requested": created.get("requested"),
         "deviation_percent": created.get("deviation_percent"),
         "note": created.get("note"),
+        "line_count": created.get("line_count"),
+        "hint": created.get("hint"),
+        "matched_food": created.get("matched_food"),
         "fatsecret_food_ids": created.get("fatsecret_food_ids"),
         "fatsecret_food_entry_ids": created.get("fatsecret_food_entry_ids"),
     }
@@ -218,6 +230,21 @@ async def pet_food_search(q: str = Query("")) -> dict[str, Any]:
     except Exception as exc:
         logger.exception("Pet food search error")
         raise HTTPException(status_code=502, detail=f"Ошибка поиска продуктов: {exc}") from exc
+
+
+@router.get("/food/mine")
+async def pet_food_mine(q: str = Query("")) -> dict[str, Any]:
+    try:
+        client = build_client()
+    except PetFatSecretError as exc:
+        raise HTTPException(status_code=502, detail=exc.message) from exc
+    if client is None:
+        return {"ok": True, "items": [], "error": "FatSecret не подключён"}
+    try:
+        items = list_user_foods(client, q)
+    except PetFatSecretError as exc:
+        raise HTTPException(status_code=502, detail=exc.message) from exc
+    return {"ok": True, "items": items}
 
 
 @router.post("/food/log")
