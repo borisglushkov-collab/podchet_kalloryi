@@ -31,7 +31,11 @@ def _merge_nutrition(
 
     if incoming_source == "fatsecret":
         return incoming
-    if existing_source == "fatsecret" and incoming_count < existing_count:
+    # Hub client sync often rebuilds meals without source=fatsecret. Never let an
+    # equal/smaller non-FatSecret payload replace a FatSecret diary.
+    if existing_source == "fatsecret" and incoming_source != "fatsecret":
+        if incoming_count > existing_count:
+            return incoming
         return existing
     if incoming_count >= existing_count:
         return incoming
@@ -178,18 +182,85 @@ def _merge_activity(
     return existing
 
 
+def _positive_minutes(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return None
+    if minutes <= 0:
+        return None
+    return minutes
+
+
+def _sleep_minutes(value: Any) -> int | None:
+    if not isinstance(value, dict):
+        return None
+    for key in ("total_min", "duration_min"):
+        minutes = _positive_minutes(value.get(key))
+        if minutes is not None:
+            return minutes
+    return None
+
+
+def _merge_sleep(existing: Any, incoming: Any) -> dict[str, Any] | None:
+    """Keep a saved night when this collect did not return one.
+
+    Mi Fitness sometimes answers «Обновить» with an empty or failed sleep
+    payload. That becomes ``None`` or ``{}`` and must not delete a night
+    already stored. A newer payload that has a duration still replaces it,
+    including when the new duration is shorter.
+    """
+    if isinstance(incoming, dict) and _sleep_minutes(incoming) is not None:
+        return incoming
+    if isinstance(existing, dict) and existing:
+        return existing
+    if isinstance(incoming, dict) and incoming:
+        return incoming
+    return None
+
+
+def _nonempty_workouts(value: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list):
+        return None
+    rows = [item for item in value if isinstance(item, dict) and item]
+    return rows or None
+
+
+def _merge_workouts(existing: Any, incoming: Any) -> list[Any] | None:
+    """Keep saved workouts when the sport-record fetch is empty or failed.
+
+    A non-empty incoming list is the cloud's current set and replaces the old one.
+    """
+    incoming_rows = _nonempty_workouts(incoming)
+    if incoming_rows is not None:
+        return incoming_rows
+    existing_rows = _nonempty_workouts(existing)
+    if existing_rows is not None:
+        return existing if isinstance(existing, list) else existing_rows
+    if isinstance(incoming, list):
+        return []
+    if isinstance(existing, list):
+        return existing
+    return None
+
+
 def _is_blank_cloud_metric(key: str, value: Any) -> bool:
     """Client sync often sends {} for unset metrics — never wipe richer auto data."""
     if not isinstance(value, dict):
         return False
-    if key == "sleep":
-        return value.get("duration_min") is None and value.get("total_min") is None
     if key == "weight":
         return value.get("kg") is None
     if key == "body_composition":
         return value.get("weight_kg") is None and value.get("kg") is None
     if key == "heart_rate":
-        return value.get("avg") is None and value.get("min") is None and value.get("max") is None
+        return (
+            value.get("avg") is None
+            and value.get("min") is None
+            and value.get("max") is None
+            and value.get("latest") is None
+        )
     return False
 
 
@@ -203,16 +274,28 @@ def merge_snapshots(existing: dict[str, Any] | None, incoming: dict[str, Any]) -
         if key == "date":
             out["date"] = value
             continue
-        # Collect may clear today's weight/sleep when the source has no reading for that day.
+        # An explicit empty scale day may clear weight. Sleep and workouts must not:
+        # a failed or empty Mi Fitness response is not "the user has no data".
         if key == "weight" and value is None:
             out.pop("weight", None)
             continue
-        if key == "sleep" and value is None:
-            out.pop("sleep", None)
+        if key == "sleep":
+            merged_sleep = _merge_sleep(existing.get("sleep"), value)
+            if merged_sleep is None:
+                out.pop("sleep", None)
+            else:
+                out["sleep"] = merged_sleep
+            continue
+        if key == "workouts":
+            merged_workouts = _merge_workouts(existing.get("workouts"), value)
+            if merged_workouts is None:
+                out.pop("workouts", None)
+            else:
+                out["workouts"] = merged_workouts
             continue
         if value is None:
             continue
-        if key in {"sleep", "weight", "body_composition", "heart_rate"} and _is_blank_cloud_metric(key, value):
+        if key in {"weight", "body_composition", "heart_rate"} and _is_blank_cloud_metric(key, value):
             continue
         if key == "nutrition":
             merged = _merge_nutrition(existing.get("nutrition"), value if isinstance(value, dict) else None)

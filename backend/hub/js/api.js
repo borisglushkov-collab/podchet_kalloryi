@@ -88,6 +88,8 @@ export const healthApi = {
     api("/api/health/fatsecret-verify", { method: "POST", body: JSON.stringify(body) }),
   medmLogin: (body) =>
     api("/api/health/medm-login", { method: "POST", body: JSON.stringify(body) }),
+  picoocLogin: (body) =>
+    api("/api/health/picooc-login", { method: "POST", body: JSON.stringify(body) }),
   disconnect: (source) =>
     api(`/api/health/disconnect/${source}`, { method: "POST" }),
 };

@@ -84,6 +84,36 @@ systemctl restart podchet-kalloriy
    curl -s http://127.0.0.1/health
    ```
 
+## Запись еды «Робот-питомец» в FatSecret
+
+`POST /api/pet/food/log` больше не вызывает `food.create.v2`: на ключе Basic этот метод отвечает Error 10 (Unknown method), он только Premier. Дневник пишется через `foods.search` (метод `foods.search`, без `region` и `language` — на Basic это база US/English), `food.get.v2` и `food_entry.create`. Имя блюда уходит в `food_entry_name`. КБЖУ набираются из готовых продуктов. Если `measurement_description` порции — `g` или `ml`, `number_of_units` — это граммы, не доля от 100 г. Калории могут отличаться на несколько процентов; после записи ответ берёт фактические КБЖУ из `food_entries.get` (`logged_source`). Поле `deviation_percent` считает отклонение от присланных чисел. Если FatSecret отказывает, строка остаётся в журнале хаба. `dry_run: true` показывает точные параметры вызовов и не создаёт строку дневника.
+
+## Токен «Робот-питомец» (PET_API_TOKEN)
+
+Новые адреса `/api/pet/*` читают переменную `PET_API_TOKEN` из `backend/.env` на VPS.
+Пока переменной нет или она пустая, эти адреса работают без заголовка — так деплой не ломает хаб.
+Перед тем как приложению ходить на прод, задайте длинный случайный токен. Деплой сохраняет уже существующий `.env`.
+
+```bash
+# на VPS, файл не коммитится
+nano /opt/podchet_kalloriy/backend/.env
+```
+
+Добавьте строку (значение сгенерируйте на сервере, не присылайте его в чат и не кладите в git):
+
+```bash
+PET_API_TOKEN=$(openssl rand -hex 32)
+# впишите в .env: PET_API_TOKEN=<вывод команды>
+systemctl restart podchet-kalloriy
+```
+
+Приложение шлёт тот же секрет в заголовке `X-Pet-Token`. Проверка без печати секрета:
+
+```bash
+curl -sS -o /dev/null -w "%{http_code}\n" http://127.0.0.1/api/pet/health
+# 401, если PET_API_TOKEN задан и заголовка нет; 200, если переменная пустая
+```
+
 ## Управление на сервере
 
 ```bash
