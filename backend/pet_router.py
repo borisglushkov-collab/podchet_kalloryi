@@ -293,6 +293,8 @@ async def pet_food_log(body: PetFoodLogIn) -> dict[str, Any]:
             "target_used": "dry_run",
             "would_target": would,
             "planned": planned,
+            "number_of_units": planned.get("number_of_units"),
+            "expected_kcal": planned.get("expected_kcal"),
         }
 
     if would == "hub":
